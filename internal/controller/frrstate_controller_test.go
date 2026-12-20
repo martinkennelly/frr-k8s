@@ -40,23 +40,26 @@ var (
 )
 
 type fakeFRRStatus struct {
-	lastApplied      string
-	lastReloadResult string
+	lastApplied        string
+	lastReloadResult   string
+	lastReloadRevision string
 }
 
 func (f *fakeFRRStatus) GetStatus() frr.Status {
 	return frr.Status{
-		Current:          f.lastApplied,
-		LastReloadResult: f.lastReloadResult,
+		Current:            f.lastApplied,
+		LastReloadResult:   f.lastReloadResult,
+		LastReloadRevision: f.lastReloadRevision,
 	}
 }
 
 type fakeConversionResult struct {
-	result string
+	result   string
+	revision string
 }
 
-func (f *fakeConversionResult) ConversionResult() string {
-	return f.result
+func (f *fakeConversionResult) ConversionStatus() (string, string) {
+	return f.result, f.revision
 }
 
 var _ = Describe("Frrk8s node status", func() {
@@ -65,6 +68,7 @@ var _ = Describe("Frrk8s node status", func() {
 		It("should report the status when notified", func() {
 			fakeStatus.lastApplied = "foo"
 			fakeStatus.lastReloadResult = "baz"
+			fakeStatus.lastReloadRevision = "previous-input"
 
 			updateChan <- NewStateEvent()
 			lastGeneration := ""
@@ -124,6 +128,7 @@ var _ = Describe("Frrk8s node status", func() {
 				}))
 
 			fakeConversionRes.result = "aaaa"
+			fakeConversionRes.revision = "new-input"
 			updateChan <- NewStateEvent()
 
 			Eventually(func() frrk8sv1beta1.FRRNodeState {
@@ -140,9 +145,11 @@ var _ = Describe("Frrk8s node status", func() {
 						"Name": Equal(testNodeName),
 					}),
 					"Status": gstruct.MatchFields(gstruct.IgnoreExtras, gstruct.Fields{
-						"RunningConfig":        Equal("foo"),
-						"LastReloadResult":     Equal("error"),
-						"LastConversionResult": Equal("aaaa"),
+						"RunningConfig":          Equal("foo"),
+						"LastReloadResult":       Equal("error"),
+						"LastConversionResult":   Equal("aaaa"),
+						"LastConversionRevision": Equal("new-input"),
+						"LastReloadRevision":     Equal("previous-input"),
 					}),
 				}))
 

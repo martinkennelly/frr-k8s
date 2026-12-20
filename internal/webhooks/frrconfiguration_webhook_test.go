@@ -4,6 +4,7 @@ package webhooks
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -13,9 +14,12 @@ import (
 	"github.com/go-kit/log"
 	"github.com/google/go-cmp/cmp"
 	"github.com/metallb/frr-k8s/api/v1beta1"
+	v1admission "k8s.io/api/admission/v1"
 	v1core "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
+	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 )
 
 const TestNamespace = "test-namespace"
@@ -340,7 +344,10 @@ func TestValidateFRRConfiguration(t *testing.T) {
 				warnings, err = validateConfigUpdate(test.config)
 			}
 			if test.failValidate && err == nil {
-				t.Fatalf("test %s failed, expecting error", test.desc)
+				t.Fatal("expected admission to reject the configuration")
+			}
+			if test.failValidate && test.expected != nil && !errors.Is(err, errNodeConfiguration) {
+				t.Fatalf("expected a configuration conflict, got %v", err)
 			}
 
 			if !cmp.Equal(test.warnings, warnings) {
@@ -351,6 +358,30 @@ func TestValidateFRRConfiguration(t *testing.T) {
 				t.Fatalf("test %s failed, %s", test.desc, cmp.Diff(test.expected, mock.configs))
 			}
 		})
+	}
+}
+
+func TestFRRValidationReportsUnavailableInputs(t *testing.T) {
+	previous := getNodes
+	getNodes = func() ([]v1core.Node, error) { return nil, errors.New("node cache unavailable") }
+	t.Cleanup(func() { getNodes = previous })
+	Logger = log.NewNopLogger()
+
+	scheme := runtime.NewScheme()
+	if err := v1beta1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(existingConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	validator := FRRConfigValidator{decoder: admission.NewDecoder(scheme)}
+	response := validator.Handle(t.Context(), admission.Request{AdmissionRequest: v1admission.AdmissionRequest{
+		Operation: v1admission.Create,
+		Object:    runtime.RawExtension{Raw: data},
+	}})
+	if response.Allowed || response.Result == nil || response.Result.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected a transient admission failure, got %+v", response)
 	}
 }
 
