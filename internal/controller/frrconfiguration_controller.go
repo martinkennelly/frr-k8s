@@ -18,8 +18,11 @@ package controller
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"net"
+	"slices"
+	"strings"
 	"sync"
 
 	corev1 "k8s.io/api/core/v1"
@@ -60,15 +63,31 @@ type FRRConfigurationReconciler struct {
 	Namespace          string
 	ReloadStatus       func()
 	conversionResult   string
+	conversionRevision string
 	conversionResMutex sync.Mutex
 	AlwaysBlockCIDRS   []net.IPNet
 	DefaultLogLevel    logging.Level
 }
 
-func (r *FRRConfigurationReconciler) ConversionResult() string {
+func (r *FRRConfigurationReconciler) ConversionStatus() (string, string) {
 	r.conversionResMutex.Lock()
 	defer r.conversionResMutex.Unlock()
-	return r.conversionResult
+	return r.conversionResult, r.conversionRevision
+}
+
+// Track the selected object revisions without hashing rendered passwords.
+func inputRevision(configs []frrk8sv1beta1.FRRConfiguration) string {
+	if !slices.ContainsFunc(configs, func(cfg frrk8sv1beta1.FRRConfiguration) bool {
+		return cfg.Labels["k8s.ovn.org/route-advertisements-aggregate"] == "true"
+	}) {
+		return ""
+	}
+	versions := make([]string, 0, len(configs))
+	for _, cfg := range configs {
+		versions = append(versions, fmt.Sprintf("%s/%s %s %d", cfg.Namespace, cfg.Name, cfg.UID, cfg.Generation))
+	}
+	slices.Sort(versions)
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(strings.Join(versions, "\n"))))
 }
 
 // +kubebuilder:rbac:groups=frrk8s.metallb.io,resources=frrconfigurations,verbs=get;list;watch;create;update;patch;delete
@@ -85,14 +104,16 @@ func (r *FRRConfigurationReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	defer level.Info(l).Log("controller", "FRRConfigurationReconciler", "end reconcile", req.String())
 	level.Debug(l).Log("controller", "FRRConfigurationReconciler", "log level controller", "debug")
 
-	lastConversionResult := r.conversionResult
+	lastConversionResult, lastRevision := r.ConversionStatus()
 	conversionResult := ConversionSuccess
+	var revision string
 
 	defer func() {
 		r.conversionResMutex.Lock()
 		r.conversionResult = conversionResult
+		r.conversionRevision = revision
 		r.conversionResMutex.Unlock()
-		if conversionResult != lastConversionResult {
+		if conversionResult != lastConversionResult || revision != lastRevision {
 			r.ReloadStatus()
 		}
 	}()
@@ -147,6 +168,7 @@ func (r *FRRConfigurationReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		return ctrl.Result{}, err
 	}
 
+	revision = inputRevision(cfgs)
 	secrets, err := r.getSecrets(ctx)
 	if err != nil {
 		conversionResult = fmt.Sprintf("failed: %v", err)
@@ -173,6 +195,7 @@ func (r *FRRConfigurationReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	level.Debug(l).Log("controller", "FRRConfigurationReconciler", "frr config", frrDump)
 
 	config.Loglevel = frr.LevelFrom(logLevel)
+	config.InputRevision = revision
 	if err := r.FRRHandler.ApplyConfig(config); err != nil {
 		updateErrors.Inc()
 		configStale.Set(1)

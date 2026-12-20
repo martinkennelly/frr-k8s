@@ -26,9 +26,11 @@ import (
 )
 
 var (
-	Logger        log.Logger
-	WebhookClient client.Reader
-	Validate      func(resources ...client.ObjectList) error
+	errValidationInputs  = errors.New("FRRConfiguration validation inputs unavailable")
+	errNodeConfiguration = errors.New("FRRConfiguration conflict")
+	Logger               log.Logger
+	WebhookClient        client.Reader
+	Validate             func(resources ...client.ObjectList) error
 )
 
 const (
@@ -90,27 +92,23 @@ func (v *FRRConfigValidator) Handle(ctx context.Context, req admission.Request) 
 	}
 
 	var warnings []string
+	var err error
 	switch req.Operation {
 	case v1.Create:
-		w, err := validateConfigCreate(&config)
-		if err != nil {
-			return admission.Denied(err.Error())
-		}
-		warnings = w
+		warnings, err = validateConfigCreate(&config)
 	case v1.Update:
-		w, err := validateConfigUpdate(&config)
-		if err != nil {
-			return admission.Denied(err.Error())
-		}
-		warnings = w
+		warnings, err = validateConfigUpdate(&config)
 	case v1.Delete:
-		w, err := validateConfigDelete(&config)
-		if err != nil {
-			return admission.Denied(err.Error())
-		}
-		warnings = w
+		warnings, err = validateConfigDelete(&config)
 	}
-	return admission.Allowed("").WithWarnings(warnings...)
+	switch {
+	case errors.Is(err, errValidationInputs):
+		return admission.Errored(http.StatusServiceUnavailable, err)
+	case err != nil:
+		return admission.Denied(err.Error())
+	default:
+		return admission.Allowed("").WithWarnings(warnings...)
+	}
 }
 
 type healthHandler struct{}
@@ -163,7 +161,7 @@ func validateConfig(frrConfig *v1beta1.FRRConfiguration) ([]string, error) {
 
 	existingNodes, err := getNodes()
 	if err != nil {
-		return warnings, err
+		return warnings, fmt.Errorf("%w: listing nodes: %w", errValidationInputs, err)
 	}
 
 	if containsDisableMP(frrConfig.Spec.BGP.Routers) {
@@ -172,7 +170,7 @@ func validateConfig(frrConfig *v1beta1.FRRConfiguration) ([]string, error) {
 
 	existingFRRConfigurations, err := getFRRConfigurations()
 	if err != nil {
-		return warnings, err
+		return warnings, fmt.Errorf("%w: listing configurations: %w", errValidationInputs, err)
 	}
 
 	matchingNodes, groupingWarnings := configsPerMatchingNode(frrConfig, selector, existingNodes, existingFRRConfigurations)
@@ -181,7 +179,7 @@ func validateConfig(frrConfig *v1beta1.FRRConfiguration) ([]string, error) {
 	for _, n := range matchingNodes {
 		err := Validate(n.cfgs)
 		if err != nil {
-			return warnings, errors.Join(err, fmt.Errorf("resource is invalid for node %s", n.name))
+			return warnings, fmt.Errorf("%w for node %s: %w", errNodeConfiguration, n.name, err)
 		}
 	}
 

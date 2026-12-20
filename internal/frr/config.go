@@ -8,6 +8,7 @@ import (
 	"embed"
 	"fmt"
 	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"sort"
@@ -35,11 +36,12 @@ var (
 )
 
 type Config struct {
-	Loglevel    Level
-	Hostname    string
-	Routers     []*RouterConfig
-	BFDProfiles []BFDProfile
-	ExtraConfig string
+	Loglevel      Level
+	Hostname      string
+	Routers       []*RouterConfig
+	BFDProfiles   []BFDProfile
+	ExtraConfig   string
+	InputRevision string
 }
 
 type reloadEvent struct {
@@ -358,7 +360,16 @@ func templateConfig(data interface{}) (string, error) {
 // writeConfigFile writes the FRR configuration file (represented as a string)
 // to 'filename'.
 func writeConfig(config string, filename string) error {
-	return os.WriteFile(filename, []byte(config), 0600)
+	file, err := os.CreateTemp(filepath.Dir(filename), ".frr-config-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(file.Name())
+	_, writeErr := file.WriteString(config)
+	if err := errors.Join(writeErr, file.Close()); err != nil {
+		return err
+	}
+	return os.Rename(file.Name(), filename)
 }
 
 // reloadConfig requests that FRR reloads the configuration file. This is
@@ -403,6 +414,9 @@ func generateAndReloadConfigFile(config *Config) error {
 	if err != nil {
 		level.Error(l).Log("op", "reload", "error", err, "cause", "template", "config", config)
 		return err
+	}
+	if config.InputRevision != "" {
+		configString = "! frr-k8s-input-revision: " + config.InputRevision + "\n" + configString
 	}
 	err = writeConfig(configString, configFileName)
 	if err != nil {
