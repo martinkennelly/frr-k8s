@@ -3,7 +3,7 @@
 {{$prefixLists:=.neighbor.Outgoing.PrefixLists}}
 {{- range $prefixList:=$prefixLists}}
 {{- range $prefix:=.SortedPrefixes }}
-{{$prefixList.IPFamily}} prefix-list {{ $prefixList.PrefixListName }} seq {{counter $prefixList.PrefixListName}} permit {{$prefix}}
+{{$prefixList.IPFamily}} prefix-list {{ $prefixList.PrefixListName }} seq {{prefixSeq $prefixList.PrefixListName $prefix}} permit {{$prefix}}
 {{- end }}
 
 route-map {{$.neighbor.ID}}-out permit {{counter $.neighbor.ID}}
@@ -18,7 +18,7 @@ route-map {{$.neighbor.ID}}-out permit {{counter $.neighbor.ID}}
 ip prefix-list {{$prefixListName}} seq {{counter $prefixListName}} deny any
 {{- end }}
 {{- range $a := .neighbor.Outgoing.PrefixesV4 }}
-ip prefix-list {{$prefixListName}} seq {{counter $prefixListName}} permit {{$a}}
+ip prefix-list {{$prefixListName}} seq {{prefixSeq $prefixListName $a}} permit {{$a}}
 {{- end }}
 
 {{$prefixListName:=.neighbor.ToAdvertisePrefixListV6}}
@@ -27,7 +27,7 @@ ip prefix-list {{$prefixListName}} seq {{counter $prefixListName}} permit {{$a}}
 ipv6 prefix-list {{$prefixListName}} seq {{counter $prefixListName}} deny any
 {{- end }}
 {{- range $a := .neighbor.Outgoing.PrefixesV6 }}
-ipv6 prefix-list {{$prefixListName}} seq {{counter $prefixListName}} permit {{$a}}
+ipv6 prefix-list {{$prefixListName}} seq {{prefixSeq $prefixListName $a}} permit {{$a}}
 {{- end }}
 
 route-map {{$.neighbor.ID}}-out permit {{counter $.neighbor.ID}}
