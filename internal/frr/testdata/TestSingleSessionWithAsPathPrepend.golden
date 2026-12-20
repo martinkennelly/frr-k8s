@@ -4,8 +4,8 @@ hostname dummyhostname
 ip nht resolve-via-default
 ipv6 nht resolve-via-default
 
-ip prefix-list 65001@192.168.1.2-65000-3-ip-aspathprepend-prefixes seq 1 permit 192.169.1.0/24
-ip prefix-list 65001@192.168.1.2-65000-3-ip-aspathprepend-prefixes seq 2 permit 192.170.1.0/22
+ip prefix-list 65001@192.168.1.2-65000-3-ip-aspathprepend-prefixes seq 93578575 permit 192.169.1.0/24
+ip prefix-list 65001@192.168.1.2-65000-3-ip-aspathprepend-prefixes seq 1303973375 permit 192.170.1.0/22
 
 route-map 192.168.1.2-out permit 1
   match ip address prefix-list 65001@192.168.1.2-65000-3-ip-aspathprepend-prefixes
@@ -14,9 +14,9 @@ route-map 192.168.1.2-out permit 1
 
 
 
-ip prefix-list 192.168.1.2-allowed-ipv4 seq 1 permit 192.169.1.0/24
-ip prefix-list 192.168.1.2-allowed-ipv4 seq 2 permit 192.169.2.0/24
-ip prefix-list 192.168.1.2-allowed-ipv4 seq 3 permit 192.170.1.0/22
+ip prefix-list 192.168.1.2-allowed-ipv4 seq 93578575 permit 192.169.1.0/24
+ip prefix-list 192.168.1.2-allowed-ipv4 seq 999546028 permit 192.169.2.0/24
+ip prefix-list 192.168.1.2-allowed-ipv4 seq 1303973375 permit 192.170.1.0/22
 
 
 ipv6 prefix-list 192.168.1.2-allowed-ipv6 seq 1 deny any
