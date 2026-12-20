@@ -73,7 +73,7 @@ func NewStateEvent() event.GenericEvent {
 }
 
 type ConversionResultFetcher interface {
-	ConversionResult() string
+	ConversionStatus() (result, revision string)
 }
 
 // +kubebuilder:rbac:groups=frrk8s.metallb.io,resources=frrnodestates,verbs=get;list;watch;create;update;patch;delete
@@ -98,11 +98,14 @@ func (r *FRRStateReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		return ctrl.Result{}, err
 	}
 	frrStatus := r.FRRStatus.GetStatus()
+	conversion, revision := r.ConversionResult.ConversionStatus()
 
 	newStatus := frrk8sv1beta1.FRRNodeStateStatus{
-		RunningConfig:        cleanPasswords(frrStatus.Current),
-		LastReloadResult:     cleanPasswords(frrStatus.LastReloadResult),
-		LastConversionResult: r.ConversionResult.ConversionResult(),
+		RunningConfig:          cleanPasswords(frrStatus.Current),
+		LastReloadResult:       cleanPasswords(frrStatus.LastReloadResult),
+		LastConversionResult:   conversion,
+		LastConversionRevision: revision,
+		LastReloadRevision:     frrStatus.LastReloadRevision,
 	}
 	if reflect.DeepEqual(state.Status, newStatus) { // Do nothing
 		return ctrl.Result{}, nil

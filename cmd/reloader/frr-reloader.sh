@@ -2,31 +2,51 @@
 
 set -o pipefail
 
-reload_frr() {
+reload_frr() (
   echo "Caught SIGHUP. Reloading FRR.."
   SECONDS=0
 
+  # The controller can queue a newer config while we test and apply this one.
+  # Keep one snapshot so both operations and the result refer to the same input.
+  snapshot=$(mktemp "$SHARED_VOLUME/.frr-reload.XXXXXX") || return
+  trap 'rm -f "$snapshot"' EXIT
+  cp "$FILE_TO_RELOAD" "$snapshot" || return
+  revision=$(sed -n '1s/^! frr-k8s-input-revision: //p' "$snapshot")
+  if ! [[ $revision =~ ^[[:xdigit:]]{64}$ ]]; then
+    revision=""
+  fi
+
   echo "Checking the configuration file syntax"
-  if ! python3 /usr/lib/frr/frr-reload.py --test --stdout "$FILE_TO_RELOAD" >"$LAST_ERROR_FILE" 2>&1 | sed 's/password.*/password <retracted>/g'; then
+  if ! python3 /usr/lib/frr/frr-reload.py --test --stdout "$snapshot" >"$LAST_ERROR_FILE" 2>&1 | sed 's/password.*/password <retracted>/g'; then
     echo "Syntax error spotted: aborting.. $SECONDS seconds"
     cat "$LAST_ERROR_FILE" | sed 's/password.*/password <retracted>/g'
-    echo -n "$(date +%s) failure"  > "$STATUSFILE"
     save_status
+    save_reload_result failure "$revision"
     return
   fi
 
   echo "Applying the configuration file"
-  if ! python3 /usr/lib/frr/frr-reload.py --reload --overwrite --stdout "$FILE_TO_RELOAD" 2>&1 | sed 's/password.*/password <retracted>/g'; then
+  if ! python3 /usr/lib/frr/frr-reload.py --reload --overwrite --stdout "$snapshot" 2>&1 | sed 's/password.*/password <retracted>/g'; then
     echo "Failed to fully apply configuration file $SECONDS seconds"
-    echo -n "$(date +%s) failure"  > "$STATUSFILE"
     save_status
+    save_reload_result failure "$revision"
     return
   fi
 
   save_status
-  echo "" > $LAST_ERROR_FILE
+  echo "" > "$LAST_ERROR_FILE"
   echo "FRR reloaded successfully! $SECONDS seconds"
-  echo -n "$(date +%s) success"  > "$STATUSFILE"
+  save_reload_result success "$revision"
+)
+
+save_reload_result() {
+  local pending_status
+  pending_status=$(mktemp "$SHARED_VOLUME/.reload-status.XXXXXX") || return
+  if ! printf '%s %s %s' "$(date +%s%N)" "$1" "$2" > "$pending_status" ||
+     ! chmod 0644 "$pending_status" || ! mv "$pending_status" "$STATUSFILE"; then
+    rm -f "$pending_status"
+    return 1
+  fi
 }
 
 save_status() {

@@ -32,6 +32,11 @@ type FRRNodeStateStatus struct {
 	LastConversionResult string `json:"lastConversionResult,omitempty"`
 	// LastReloadResult represents the status of the last configuration update operation by FRR, contains "success" or an error.
 	LastReloadResult string `json:"lastReloadResult,omitempty"`
+	// LastConversionRevision identifies the selected FRRConfiguration revisions used for LastConversionResult.
+	// It is set when an OVN aggregate is selected.
+	LastConversionRevision string `json:"lastConversionRevision,omitempty"`
+	// LastReloadRevision identifies the input configuration attempted by the reloader.
+	LastReloadRevision string `json:"lastReloadRevision,omitempty"`
 }
 
 //+kubebuilder:object:root=true
