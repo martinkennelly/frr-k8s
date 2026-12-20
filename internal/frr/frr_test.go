@@ -81,6 +81,9 @@ func testSetup(t *testing.T) {
 	os.Setenv("FRR_CONFIG_FILE", configFile)
 	_ = os.Remove(configFile) // removing leftovers from previous runs
 	osHostname = testOsHostname
+	netInterfaceAddrs = func() ([]net.Addr, error) {
+		return []net.Addr{&net.IPNet{IP: net.ParseIP("192.168.1.100"), Mask: net.CIDRMask(24, 32)}}, nil
+	}
 }
 
 func testNewFRR(t *testing.T, ctx context.Context) *FRR {
@@ -146,6 +149,41 @@ func TestSingleSession(t *testing.T) {
 	}
 
 	testCheckConfigFile(t)
+}
+
+func TestOutgoingPrefixSequenceStable(t *testing.T) {
+	sequences := func(prefixes ...string) map[string]string {
+		t.Helper()
+		config := &Config{Routers: []*RouterConfig{{
+			MyASN: 65000,
+			Neighbors: []*NeighborConfig{{
+				IPFamily: ipfamily.IPv4,
+				ASN:      "65001",
+				Addr:     "192.168.1.2",
+				Outgoing: AllowedOut{PrefixesV4: prefixes},
+			}},
+		}}}
+		rendered, err := templateConfig(config)
+		if err != nil {
+			t.Fatalf("failed to render config: %v", err)
+		}
+		result := map[string]string{}
+		for _, line := range strings.Split(rendered, "\n") {
+			fields := strings.Fields(line)
+			if len(fields) == 7 && fields[0] == "ip" && fields[1] == "prefix-list" && fields[3] == "seq" {
+				result[fields[6]] = fields[4]
+			}
+		}
+		return result
+	}
+
+	before := sequences("10.0.0.0/24", "10.0.2.0/24")
+	after := sequences("10.0.0.0/24", "10.0.1.0/24", "10.0.2.0/24")
+	for _, prefix := range []string{"10.0.0.0/24", "10.0.2.0/24"} {
+		if before[prefix] != after[prefix] {
+			t.Errorf("sequence for %s changed from %s to %s", prefix, before[prefix], after[prefix])
+		}
+	}
 }
 
 func TestSingleSessionWithNextHopV4(t *testing.T) {

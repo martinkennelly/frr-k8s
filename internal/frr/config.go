@@ -7,6 +7,7 @@ import (
 	"context"
 	"embed"
 	"fmt"
+	"hash/fnv"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -267,6 +268,7 @@ type L3VNI struct {
 // 'globalConfigTemplate' using 'data'.
 func templateConfig(data interface{}) (string, error) {
 	counterMap := map[string]int{}
+	prefixSequences := map[string]map[int]struct{}{}
 	t, err := template.New("frr.tmpl").Funcs(
 		template.FuncMap{
 			"counter": func(counterName string) int {
@@ -274,6 +276,32 @@ func templateConfig(data interface{}) (string, error) {
 				counter++
 				counterMap[counterName] = counter
 				return counter
+			},
+			// Exact outbound prefixes are order-independent. Stable sequence
+			// numbers keep an addition or removal from renumbering the whole list.
+			"prefixSeq": func(prefixListName, prefix string) int {
+				used := prefixSequences[prefixListName]
+				if used == nil {
+					used = map[int]struct{}{}
+					prefixSequences[prefixListName] = used
+				}
+				hash := fnv.New32a()
+				_, _ = hash.Write([]byte(prefix))
+				seq := int(hash.Sum32() & 0x7fffffff)
+				if seq == 0 {
+					seq = 1
+				}
+				for {
+					if _, exists := used[seq]; !exists {
+						used[seq] = struct{}{}
+						return seq
+					}
+					if seq == 0x7fffffff {
+						seq = 1
+					} else {
+						seq++
+					}
+				}
 			},
 			"frrIPFamily": func(ipFamily ipfamily.Family) string {
 				if ipFamily == "ipv6" {
