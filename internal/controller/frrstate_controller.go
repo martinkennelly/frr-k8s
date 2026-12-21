@@ -20,6 +20,7 @@ import (
 	"context"
 	"reflect"
 	"regexp"
+	"sync/atomic"
 
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -43,6 +44,11 @@ import (
 
 var passwordRegex = regexp.MustCompile(`password.*`)
 
+const (
+	conversionRevisionAnnotation = "frrk8s.metallb.io/last-conversion-revision"
+	reloadRevisionAnnotation     = "frrk8s.metallb.io/last-reload-revision"
+)
+
 // FRRStateReconciler reconciles the FRRStatus object.
 type FRRStateReconciler struct {
 	client.Client
@@ -51,6 +57,7 @@ type FRRStateReconciler struct {
 	NodeName         string
 	FRRStatus        frr.StatusFetcher
 	ConversionResult ConversionResultFetcher
+	revisionsPruned  atomic.Bool
 }
 
 type stateEvent struct {
@@ -107,19 +114,65 @@ func (r *FRRStateReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		LastConversionRevision: revision,
 		LastReloadRevision:     frrStatus.LastReloadRevision,
 	}
-	if reflect.DeepEqual(state.Status, newStatus) { // Do nothing
-		return ctrl.Result{}, nil
+	comparison := newStatus
+	if r.revisionsPruned.Load() {
+		comparison.LastConversionRevision = state.Status.LastConversionRevision
+		comparison.LastReloadRevision = state.Status.LastReloadRevision
 	}
-
-	state.Status = newStatus
-	err = r.Client.Status().Update(ctx, state)
-	if err != nil {
-		level.Error(l).Log("controller", "FRRStateReconciler", "failed to update", err)
+	statusChanged := !reflect.DeepEqual(state.Status, comparison)
+	if statusChanged {
+		state.Status = newStatus
+		err = r.Client.Status().Update(ctx, state)
+		if err != nil {
+			level.Error(l).Log("controller", "FRRStateReconciler", "failed to update", err)
+			return ctrl.Result{}, err
+		}
+		if (revision != "" && state.Status.LastConversionRevision == "") ||
+			(frrStatus.LastReloadRevision != "" && state.Status.LastReloadRevision == "") {
+			r.revisionsPruned.Store(true)
+		}
+	}
+	if err := r.mirrorRevisions(ctx, state, revision, frrStatus.LastReloadRevision); err != nil {
+		level.Error(l).Log("controller", "FRRStateReconciler", "failed to mirror revisions", err)
 		return ctrl.Result{}, err
 	}
-	level.Debug(l).Log("controller", "FRRStateReconciler", "updated nodestate", dumpResource(state))
+	if statusChanged {
+		level.Debug(l).Log("controller", "FRRStateReconciler", "updated nodestate", dumpResource(state))
+	}
 
 	return ctrl.Result{}, nil
+}
+
+// mirrorRevisions keeps the revision correlation available on clusters whose
+// FRRNodeState CRD predates the revision status fields and prunes them.
+func (r *FRRStateReconciler) mirrorRevisions(ctx context.Context, state *frrk8sv1beta1.FRRNodeState, conversion, reload string) error {
+	wantConversion, wantReload := conversion, reload
+	if state.Status.LastConversionRevision == conversion {
+		wantConversion = ""
+	}
+	if state.Status.LastReloadRevision == reload {
+		wantReload = ""
+	}
+	annotations := state.GetAnnotations()
+	if annotations[conversionRevisionAnnotation] == wantConversion &&
+		annotations[reloadRevisionAnnotation] == wantReload {
+		return nil
+	}
+	patch := client.MergeFrom(state.DeepCopy())
+	if state.Annotations == nil {
+		state.Annotations = map[string]string{}
+	}
+	setAnnotation(state.Annotations, conversionRevisionAnnotation, wantConversion)
+	setAnnotation(state.Annotations, reloadRevisionAnnotation, wantReload)
+	return r.Client.Patch(ctx, state, patch)
+}
+
+func setAnnotation(annotations map[string]string, key, value string) {
+	if value == "" {
+		delete(annotations, key)
+		return
+	}
+	annotations[key] = value
 }
 
 // SetupWithManager sets up the controller with the Manager.
