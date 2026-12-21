@@ -60,6 +60,8 @@ COPY --from=builder /build/statuscleaner /statuscleaner
 COPY --from=builder /build/frr-metrics /frr-metrics
 COPY --from=builder /build/frr-status /frr-status
 COPY cmd/reloader/frr-reloader.sh /frr-reloader.sh
+COPY cmd/reloader/frr-coalesce.py /usr/lib/frr/frr-coalesce.py
+COPY cmd/reloader/vtysh-coalesce /usr/lib/frr/vtysh-bin/vtysh
 COPY LICENSE /
 
 LABEL org.opencontainers.image.authors="metallb" \
