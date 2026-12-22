@@ -139,7 +139,6 @@ func TestMergeFRRConfigurationsLifecycle(t *testing.T) {
 	localLabeled := testConfig("local", "ns", testLabelValue, hostnameSelector(testHostname))
 	unlabeled := testConfig("unlabeled", "ns", "", unlabeledSelector())
 	multiNode := testConfig("multi", "ns", "", roleSelector())
-	otherLabeled := testConfig("other", "ns", testOtherNode, hostnameSelector(testOtherHost))
 
 	t.Run("unlabeled and local labeled configs are unioned", func(t *testing.T) {
 		merged, err := mergeFRRConfigurations(
@@ -151,19 +150,6 @@ func TestMergeFRRConfigurationsLifecycle(t *testing.T) {
 		}
 		if len(merged) != 3 {
 			t.Fatalf("got %d configs, want 3", len(merged))
-		}
-	})
-
-	t.Run("other node labeled config is excluded from both sources", func(t *testing.T) {
-		merged, err := mergeFRRConfigurations(
-			[]frrk8sv1beta1.FRRConfiguration{otherLabeled},
-			[]frrk8sv1beta1.FRRConfiguration{otherLabeled},
-			testNodeLabels(), testLabelKey, testLabelValue)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(merged) != 0 {
-			t.Fatalf("other-node config leaked into union: %v", merged)
 		}
 	})
 
@@ -268,23 +254,26 @@ func TestMergeFRRConfigurationsLifecycle(t *testing.T) {
 
 // TestTwoCacheUnionMatchesFullList is the offline per-VRF config equivalence
 // gate: for every lifecycle transition, the configsForNode result from the
-// two-cache union must equal the result from the full namespace list.
+// two-cache union must equal the result from a single cache observing the
+// same two selector populations (local labeled configs plus unlabeled
+// configs). Other-node labeled configs are not part of either population.
 func TestTwoCacheUnionMatchesFullList(t *testing.T) {
 	const cudnCount = 100
 	local := make([]frrk8sv1beta1.FRRConfiguration, 0, cudnCount)
-	remote := make([]frrk8sv1beta1.FRRConfiguration, 0, cudnCount)
 	unlabeled := []frrk8sv1beta1.FRRConfiguration{
 		testConfig("template", "ns", "", unlabeledSelector()),
 		testConfig("receive", "ns", "", unlabeledSelector()),
 	}
 	for i := 0; i < cudnCount; i++ {
 		local = append(local, testConfig(fmt.Sprintf("cudn-%d-local", i), "ns", testLabelValue, hostnameSelector(testHostname)))
-		remote = append(remote, testConfig(fmt.Sprintf("cudn-%d-remote", i), "ns", RouteAdvertisementsNodeLabel(testOtherNode), hostnameSelector(testOtherHost)))
 	}
 
 	nodeLabels := testNodeLabels()
 	compare := func(primary, fallback []frrk8sv1beta1.FRRConfiguration) {
 		t.Helper()
+		// The realistic single-cache baseline is the union of the two
+		// selector populations. A namespace-wide list would also contain
+		// other-node labeled configs, which neither cache can observe.
 		full := append([]frrk8sv1beta1.FRRConfiguration{}, primary...)
 		full = append(full, fallback...)
 		want, err := configsForNode(full, nodeLabels)
@@ -308,7 +297,6 @@ func TestTwoCacheUnionMatchesFullList(t *testing.T) {
 
 	primary := append([]frrk8sv1beta1.FRRConfiguration{}, local...)
 	fallback := append([]frrk8sv1beta1.FRRConfiguration{}, unlabeled...)
-	fallback = append(fallback, remote...)
 	compare(primary, fallback)
 
 	// OVN label backfill: an unlabeled config becomes local-labeled.
@@ -342,7 +330,33 @@ func TestTwoCacheUnionMatchesFullList(t *testing.T) {
 	compare(primary, fallback)
 }
 
-func TestHostnameChangeAndCollision(t *testing.T) {
+func TestMergeExcludesOtherNodeLabeledConfigs(t *testing.T) {
+	// The cache selectors make another node's labeled config unreachable in
+	// normal operation. The merge still fails safe if a stale or
+	// misconfigured cache surfaces one.
+	other := testConfig("other", "ns", testOtherNode, hostnameSelector(testOtherHost))
+	for _, tc := range []struct {
+		name     string
+		primary  []frrk8sv1beta1.FRRConfiguration
+		fallback []frrk8sv1beta1.FRRConfiguration
+	}{
+		{name: "primary", primary: []frrk8sv1beta1.FRRConfiguration{other}},
+		{name: "fallback", fallback: []frrk8sv1beta1.FRRConfiguration{other}},
+		{name: "both", primary: []frrk8sv1beta1.FRRConfiguration{other}, fallback: []frrk8sv1beta1.FRRConfiguration{other}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			merged, err := mergeFRRConfigurations(tc.primary, tc.fallback, testNodeLabels(), testLabelKey, testLabelValue)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(merged) != 0 {
+				t.Fatalf("other-node config leaked into union: %v", merged)
+			}
+		})
+	}
+}
+
+func TestHostnameChange(t *testing.T) {
 	localLabeled := testConfig("local", "ns", testLabelValue, hostnameSelector(testHostname))
 	unlabeled := testConfig("unlabeled", "ns", "", unlabeledSelector())
 
@@ -363,24 +377,69 @@ func TestHostnameChangeAndCollision(t *testing.T) {
 		t.Fatalf("hostname change selected %d configs, want changed and unlabeled", len(selected))
 	}
 
-	// Hostname collision: two nodes share a hostname, so both match the same
-	// config. The two-cache union must preserve that existing behavior.
-	collidingLabels := map[string]string{kubernetesHostnameLabel: testHostname}
-	colliding := testConfig("colliding", "ns", testLabelValue, hostnameSelector(testHostname))
-	merged, err = mergeFRRConfigurations(
-		[]frrk8sv1beta1.FRRConfiguration{colliding},
-		[]frrk8sv1beta1.FRRConfiguration{unlabeled},
-		collidingLabels, testLabelKey, testLabelValue)
+}
+
+func TestHostnameCollisionOwnLabelOnly(t *testing.T) {
+	// Two nodes erroneously share kubernetes.io/hostname. A legacy
+	// namespace-wide list would select both per-node configs on both nodes.
+	// The two-cache design deliberately delivers only the local OVN-labeled
+	// config plus unlabeled configs; this own-label-only behavior is a
+	// documented change for the collision case.
+	collidingLabels := map[string]string{
+		kubernetesHostnameLabel:          testHostname,
+		"node-role.kubernetes.io/worker": "",
+	}
+	local := testConfig("local", "ns", testLabelValue, hostnameSelector(testHostname))
+	other := testConfig("other", "ns", testOtherNode, hostnameSelector(testHostname))
+	unlabeled := testConfig("unlabeled", "ns", "", unlabeledSelector())
+
+	primary := []frrk8sv1beta1.FRRConfiguration{local}
+	fallback := []frrk8sv1beta1.FRRConfiguration{unlabeled}
+	merged, err := mergeFRRConfigurations(primary, fallback, collidingLabels, testLabelKey, testLabelValue)
 	if err != nil {
 		t.Fatal(err)
 	}
-	selected, err = configsForNode(merged, collidingLabels)
+	selected, err := configsForNode(merged, collidingLabels)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(selected) != 2 {
-		t.Fatalf("hostname collision selected %d configs, want colliding and unlabeled", len(selected))
+	got := configNames(selected)
+	want := []string{"local", "unlabeled"}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Fatalf("two-cache collision selection differs (-want +got):\n%s", diff)
 	}
+
+	// Equivalence baseline: a single cache observing exactly the two selector
+	// populations selects the same set as the two-cache union.
+	visible := append([]frrk8sv1beta1.FRRConfiguration{}, primary...)
+	visible = append(visible, fallback...)
+	visibleSelected, err := configsForNode(visible, collidingLabels)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if diff := cmp.Diff(configNames(visibleSelected), got); diff != "" {
+		t.Fatalf("two-cache union differs from the visible single-cache list (-want +got):\n%s", diff)
+	}
+
+	// The legacy namespace-wide list also selects the other node's config
+	// because both nodes share the hostname. This intentional difference is
+	// the own-label-only behavior change documented in the design.
+	legacy, err := configsForNode([]frrk8sv1beta1.FRRConfiguration{local, other, unlabeled}, collidingLabels)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if diff := cmp.Diff([]string{"local", "other", "unlabeled"}, configNames(legacy)); diff != "" {
+		t.Fatalf("legacy full-list collision baseline changed (-want +got):\n%s", diff)
+	}
+}
+
+func configNames(configs []frrk8sv1beta1.FRRConfiguration) []string {
+	names := make([]string, 0, len(configs))
+	for _, cfg := range configs {
+		names = append(names, cfg.Name)
+	}
+	sort.Strings(names)
+	return names
 }
 
 func TestListConfigsTwoCacheAndSecrets(t *testing.T) {

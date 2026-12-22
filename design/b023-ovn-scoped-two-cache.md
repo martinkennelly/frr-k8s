@@ -59,6 +59,21 @@ debounce; it is not claimed to be atomic. In-cluster transition tests must
 verify config/RIB convergence across label add/remove, backfill, and
 hostname changes.
 
+### Hostname collision semantics
+
+`configsForNode` selects every configuration whose nodeSelector matches the
+node labels. With a namespace-wide cache, two nodes that erroneously share
+`kubernetes.io/hostname` would each select both nodes' OVN-labeled per-node
+configurations. The two-cache split cannot preserve that behavior without
+watching every labeled configuration on every node, which would defeat the
+fan-out reduction. It therefore deliberately uses own-label-only delivery:
+the primary cache contains configurations labeled for this node, the fallback
+contains only unlabeled configurations, and configurations labeled for other
+nodes are never visible. This is a behavior change for the duplicate-hostname
+misconfiguration and requires explicit approval before the in-cluster A/B.
+`TestHostnameCollisionOwnLabelOnly` pins the new behavior and its equivalence
+to a single cache observing the same two selector populations.
+
 ## Metrics
 
 All metrics use the scraped `frrk8s_` prefix:
@@ -75,17 +90,43 @@ All metrics use the scraped `frrk8s_` prefix:
 - `frrconfiguration_label_contract_violations_total`: rejected labeled
   configurations.
 
+### Label-contract alert
+
+The fail-closed contract rejects the whole node configuration on any
+label-authority violation. Pair the prototype with an alert so one bad
+labeled configuration cannot silently stall FRR updates:
+
+```yaml
+groups:
+- name: frr-k8s-ovn-scoped-cache
+  rules:
+  - alert: FRRConfigurationLabelContractViolation
+    expr: increase(frrk8s_k8s_client_frrconfiguration_label_contract_violations_total[5m]) > 0
+    labels:
+      severity: warning
+    annotations:
+      summary: FRRConfiguration label-authority violation on {{ $labels.instance }}
+      description: A labeled FRRConfiguration violated the OVN per-node label contract; the affected node is not applying FRR updates.
+```
+
+In-cluster negative test: apply a labeled multi-node FRRConfiguration, verify
+the reconcile fails closed (no FRR config change), the metric increments, and
+the alert fires; delete it and verify recovery.
+
 ## Offline evidence
 
 `go test -short ./internal/controller ./cmd/frr-k8s-controller` covers:
 
 - OVN label encoding, including over-63-character names and validity.
 - Primary/fallback selector semantics.
-- Lifecycle union equivalence against the full namespace list for 100 local
-  CUDNs, 100 remote CUDNs, and two unlabeled configs: create, update, delete,
-  label backfill, label removal, and shuffled union ordering.
+- Lifecycle union equivalence against the realistic single-cache baseline
+  (local labeled primary plus unlabeled fallback) for 100 local CUDNs and two
+  unlabeled configs: create, update, delete, label backfill, label removal,
+  and shuffled union ordering. Other-node labeled configs are unreachable
+  through the cache selectors; the merge also fails safe if a stale or
+  misconfigured cache surfaces one.
 - Labeled multi-node and matchExpressions negative tests.
-- Hostname change and hostname collision behavior.
+- Hostname change and own-label-only hostname collision behavior.
 - Secret reads remaining on the manager cache.
 - Cache source gauges.
 
@@ -106,6 +147,7 @@ For each real node, capture and compare:
    `workloadComplete`, connectivity, and cross-CUDN isolation.
 4. Cache objects by source, initial-list objects/bytes, watch events, reconcile
    p95/p99, FRR CPU/RSS, and explicitly collected API/etcd CPU.
+5. The label-contract negative test and alert described above.
 
 Pass requires exit 0, 100 accepted/non-degraded RAs, identical per-real-node
 config hashes/live configs/RIBs, successful conversion/reload, and no
