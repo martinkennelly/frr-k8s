@@ -267,15 +267,23 @@ func TestTwoCacheUnionMatchesFullList(t *testing.T) {
 	for i := 0; i < cudnCount; i++ {
 		local = append(local, testConfig(fmt.Sprintf("cudn-%d-local", i), "ns", testLabelValue, hostnameSelector(testHostname)))
 	}
+	// Other nodes' per-node configs are present in the legacy
+	// namespace-wide list but unreachable through either cache selector.
+	// With unique hostnames their selectors do not match this node, so the
+	// full-list and two-cache selections must be identical.
+	otherNode := make([]frrk8sv1beta1.FRRConfiguration, 0, cudnCount)
+	for i := 0; i < cudnCount; i++ {
+		otherNode = append(otherNode, testConfig(fmt.Sprintf("cudn-%d-other", i), "ns", testOtherNode, hostnameSelector(testOtherHost)))
+	}
 
 	nodeLabels := testNodeLabels()
 	compare := func(primary, fallback []frrk8sv1beta1.FRRConfiguration) {
 		t.Helper()
-		// The realistic single-cache baseline is the union of the two
-		// selector populations. A namespace-wide list would also contain
-		// other-node labeled configs, which neither cache can observe.
+		// The baseline is the legacy namespace-wide list, including other
+		// nodes' labeled configs.
 		full := append([]frrk8sv1beta1.FRRConfiguration{}, primary...)
 		full = append(full, fallback...)
+		full = append(full, otherNode...)
 		want, err := configsForNode(full, nodeLabels)
 		if err != nil {
 			t.Fatal(err)
@@ -382,9 +390,10 @@ func TestHostnameChange(t *testing.T) {
 func TestHostnameCollisionOwnLabelOnly(t *testing.T) {
 	// Two nodes erroneously share kubernetes.io/hostname. A legacy
 	// namespace-wide list would select both per-node configs on both nodes.
-	// The two-cache design deliberately delivers only the local OVN-labeled
-	// config plus unlabeled configs; this own-label-only behavior is a
-	// documented change for the collision case.
+	// Duplicate hostnames violate the documented precondition and are
+	// unsupported. The two-cache design deliberately keeps own-label-only
+	// delivery in that case: the local OVN-labeled config plus unlabeled
+	// configs.
 	collidingLabels := map[string]string{
 		kubernetesHostnameLabel:          testHostname,
 		"node-role.kubernetes.io/worker": "",
@@ -423,7 +432,8 @@ func TestHostnameCollisionOwnLabelOnly(t *testing.T) {
 
 	// The legacy namespace-wide list also selects the other node's config
 	// because both nodes share the hostname. This intentional difference is
-	// the own-label-only behavior change documented in the design.
+	// the documented consequence of violating the hostname-uniqueness
+	// precondition.
 	legacy, err := configsForNode([]frrk8sv1beta1.FRRConfiguration{local, other, unlabeled}, collidingLabels)
 	if err != nil {
 		t.Fatal(err)
