@@ -1,0 +1,53 @@
+#!/bin/bash
+# frr-reload.py applies each delta in one "vtysh -f". A node-scale delta
+# re-enters the same context hundreds of times, which FRR applies very
+# slowly. Coalesce adjacent repeated contexts before applying. Parse-only
+# (-m) calls must see the original file.
+
+set -o pipefail
+
+coalescer="${FRR_COALESCER:-/usr/lib/frr/frr-coalesce.py}"
+tmpdir="${FRR_COALESCE_TMPDIR:-/tmp}"
+vtysh="${FRR_VTYSH:-/usr/bin/vtysh}"
+
+for arg in "$@"; do
+  if [[ "$arg" == "-m" ]]; then
+    exec "$vtysh" "$@"
+  fi
+done
+
+args=()
+tmps=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -f)
+      if [[ -n "$2" && "$2" != "-" && -f "$2" && -r "$coalescer" ]]; then
+        if tmp=$(mktemp "$tmpdir/vtysh-coalesce.XXXXXX" 2>/dev/null); then
+          tmps+=("$tmp")
+          if python3 "$coalescer" "$2" "$tmp" && [[ -s "$tmp" ]]; then
+            args+=("-f" "$tmp")
+          else
+            args+=("-f" "$2")
+          fi
+        else
+          args+=("-f" "$2")
+        fi
+        shift 2
+      else
+        args+=("$1")
+        shift
+      fi
+      ;;
+    *)
+      args+=("$1")
+      shift
+      ;;
+  esac
+done
+
+"$vtysh" "${args[@]}"
+rc=$?
+for tmp in "${tmps[@]}"; do
+  rm -f "$tmp"
+done
+exit $rc
