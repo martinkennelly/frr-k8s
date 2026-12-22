@@ -124,12 +124,15 @@ the alert fires; delete it and verify recovery.
 
 - OVN label encoding, including over-63-character names and validity.
 - Primary/fallback selector semantics.
-- Lifecycle union equivalence against the realistic single-cache baseline
-  (local labeled primary plus unlabeled fallback) for 100 local CUDNs and two
-  unlabeled configs: create, update, delete, label backfill, label removal,
-  and shuffled union ordering. Other-node labeled configs are unreachable
-  through the cache selectors; the merge also fails safe if a stale or
-  misconfigured cache surfaces one.
+- Lifecycle union equivalence against the legacy namespace-wide full-list
+  baseline for 100 local CUDNs, two unlabeled configs, and 100 other-node
+  labeled configs: create, update, delete, label backfill, label removal,
+  and shuffled union ordering. The baseline is the single-cache
+  `configsForNode` result over the full namespace list, including other
+  nodes' labeled configs; with unique hostnames their selectors do not match
+  this node, so the two-cache union must select the identical set.
+  Other-node labeled configs are unreachable through the cache selectors;
+  the merge also fails safe if a stale or misconfigured cache surfaces one.
 - Labeled multi-node and matchExpressions negative tests.
 - Hostname-uniqueness precondition and own-label-only collision
   consequence, plus hostname change behavior.
