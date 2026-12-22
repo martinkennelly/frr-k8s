@@ -61,18 +61,23 @@ hostname changes.
 
 ### Hostname collision semantics
 
+The two-cache split requires `kubernetes.io/hostname` values to be unique
+across nodes. Duplicate hostname labels are unsupported user error, not a
+supported configuration the prototype tries to detect or repair.
+
 `configsForNode` selects every configuration whose nodeSelector matches the
 node labels. With a namespace-wide cache, two nodes that erroneously share
 `kubernetes.io/hostname` would each select both nodes' OVN-labeled per-node
 configurations. The two-cache split cannot preserve that behavior without
 watching every labeled configuration on every node, which would defeat the
-fan-out reduction. It therefore deliberately uses own-label-only delivery:
-the primary cache contains configurations labeled for this node, the fallback
-contains only unlabeled configurations, and configurations labeled for other
-nodes are never visible. This is a behavior change for the duplicate-hostname
-misconfiguration and requires explicit approval before the in-cluster A/B.
-`TestHostnameCollisionOwnLabelOnly` pins the new behavior and its equivalence
-to a single cache observing the same two selector populations.
+fan-out reduction. It therefore documents the precondition and keeps
+own-label-only delivery: the primary cache contains configurations labeled
+for this node, the fallback contains only unlabeled configurations, and
+configurations labeled for other nodes are never visible. With unique
+hostnames that selection is identical to the legacy full list, which the
+lifecycle equivalence test verifies against a namespace-wide baseline that
+includes other nodes' configs. `TestHostnameCollisionOwnLabelOnly` pins the
+consequence of violating the precondition.
 
 ## Metrics
 
@@ -126,7 +131,8 @@ the alert fires; delete it and verify recovery.
   through the cache selectors; the merge also fails safe if a stale or
   misconfigured cache surfaces one.
 - Labeled multi-node and matchExpressions negative tests.
-- Hostname change and own-label-only hostname collision behavior.
+- Hostname-uniqueness precondition and own-label-only collision
+  consequence, plus hostname change behavior.
 - Secret reads remaining on the manager cache.
 - Cache source gauges.
 

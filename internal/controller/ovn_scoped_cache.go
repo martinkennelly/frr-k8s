@@ -29,6 +29,22 @@ const (
 	kubernetesHostnameLabel         = "kubernetes.io/hostname"
 )
 
+// Hostname uniqueness precondition
+//
+// The two-cache split requires kubernetes.io/hostname values to be unique
+// across nodes; duplicate hostname labels are unsupported user error. OVN
+// per-node FRRConfigurations are labeled with their node name and pin that
+// node's hostname, so with unique hostnames a configuration labeled for
+// another node can never match this node and is safe to exclude from the
+// primary and fallback caches.
+//
+// If two nodes nevertheless share a hostname, the legacy namespace-wide
+// list would select both nodes' per-node configurations on both nodes,
+// while the two-cache view deliberately keeps own-label-only selection:
+// this node's labeled configurations plus unlabeled configurations. The
+// split does not attempt collision detection or fallback; the hostname
+// uniqueness precondition is the supported way to avoid that consequence.
+
 // errConfigNotForLocalNode marks a labeled configuration whose selector no
 // longer matches this node, for example after a hostname change. It is not a
 // contract violation: the configuration is simply not ours to apply.
