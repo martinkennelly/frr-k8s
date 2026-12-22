@@ -50,6 +50,35 @@ func TestDebounce(t *testing.T) {
 	}
 }
 
+func TestDebounceWaitsForQuietPeriod(t *testing.T) {
+	result := make(chan *Config, 10)
+	dummyUpdate := func(config *Config) error {
+		result <- config
+		return nil
+	}
+
+	reload := make(chan reloadEvent)
+	defer close(reload)
+	quietPeriod := 100 * time.Millisecond
+	debouncer(context.Background(), dummyUpdate, reload, quietPeriod, failureTimer)
+
+	reload <- reloadEvent{config: &Config{Hostname: "1"}}
+	time.Sleep(quietPeriod / 2)
+	reload <- reloadEvent{config: &Config{Hostname: "2"}}
+	time.Sleep(quietPeriod * 3 / 4)
+	if len(result) != 0 {
+		t.Fatal("received update before the quiet period elapsed")
+	}
+
+	time.Sleep(quietPeriod)
+	if len(result) != 1 {
+		t.Fatal("received extra updates", len(result))
+	}
+	if updated := <-result; updated.Hostname != "2" {
+		t.Fatal("Config was not updated to the latest value")
+	}
+}
+
 func TestDebounceRetry(t *testing.T) {
 	result := make(chan *Config, 10) // buffered to accommodate spurious rewrites
 	count := 0

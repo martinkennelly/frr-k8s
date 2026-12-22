@@ -418,9 +418,9 @@ func generateAndReloadConfigFile(config *Config) error {
 	return nil
 }
 
-// debouncer takes a function that processes an Config, a channel where
-// the update requests are sent, and squashes any requests coming in a given timeframe
-// as a single request.
+// debouncer takes a function that processes a Config and a channel where update
+// requests are sent. It waits for a quiet period before processing the latest
+// config so a stream of updates does not trigger reloads of stale snapshots.
 func debouncer(ctx context.Context, body func(config *Config) error,
 	reload <-chan reloadEvent,
 	reloadInterval time.Duration,
@@ -429,7 +429,21 @@ func debouncer(ctx context.Context, body func(config *Config) error,
 	go func() {
 		var config *Config
 		var timeOut <-chan time.Time
-		timerSet := false
+		var timer *time.Timer
+		resetTimer := func(d time.Duration) {
+			if timer == nil {
+				timer = time.NewTimer(d)
+			} else {
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				timer.Reset(d)
+			}
+			timeOut = timer.C
+		}
 		for {
 			select {
 			case newCfg, ok := <-reload:
@@ -447,19 +461,18 @@ func debouncer(ctx context.Context, body func(config *Config) error,
 				if !newCfg.useOld {
 					config = newCfg.config
 				}
-				if !timerSet {
-					timeOut = time.After(reloadInterval)
-					timerSet = true
-				}
+				resetTimer(reloadInterval)
 			case <-timeOut:
 				err := body(config)
 				if err != nil {
-					timeOut = time.After(failureRetryInterval)
-					timerSet = true
+					resetTimer(failureRetryInterval)
 					continue
 				}
-				timerSet = false
+				timeOut = nil
 			case <-ctx.Done():
+				if timer != nil {
+					timer.Stop()
+				}
 				return
 			}
 		}
