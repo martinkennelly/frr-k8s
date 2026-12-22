@@ -6,7 +6,8 @@
 
 set -o pipefail
 
-coalescer="${FRR_COALESCER:-/usr/lib/frr/frr-coalesce.py}"
+script_dir=$(cd "$(dirname "$0")" && pwd)
+coalescer="${FRR_COALESCER:-$script_dir/../frr-coalesce.py}"
 tmpdir="${FRR_COALESCE_TMPDIR:-/tmp}"
 vtysh="${FRR_VTYSH:-/usr/bin/vtysh}"
 

@@ -1887,7 +1887,9 @@ spec:
       - command:
         - /bin/sh
         - -c
-        - cp -f /frr-reloader.sh /etc/frr_reloader/
+        - cp -f /frr-reloader.sh /usr/lib/frr/frr-coalesce.py /etc/frr_reloader/ &&
+          mkdir -p /etc/frr_reloader/vtysh-bin && cp -f /usr/lib/frr/vtysh-bin/vtysh
+          /etc/frr_reloader/vtysh-bin/
         image: quay.io/metallb/frr-k8s:main
         name: cp-reloader
         volumeMounts:
