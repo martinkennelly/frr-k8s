@@ -254,9 +254,10 @@ func TestMergeFRRConfigurationsLifecycle(t *testing.T) {
 
 // TestTwoCacheUnionMatchesFullList is the offline per-VRF config equivalence
 // gate: for every lifecycle transition, the configsForNode result from the
-// two-cache union must equal the result from a single cache observing the
-// same two selector populations (local labeled configs plus unlabeled
-// configs). Other-node labeled configs are not part of either population.
+// two-cache union must equal the result from the legacy namespace-wide list,
+// including other nodes' labeled configs. With unique hostnames those
+// other-node selectors do not match the local node, so the two selections
+// must be identical.
 func TestTwoCacheUnionMatchesFullList(t *testing.T) {
 	const cudnCount = 100
 	local := make([]frrk8sv1beta1.FRRConfiguration, 0, cudnCount)
