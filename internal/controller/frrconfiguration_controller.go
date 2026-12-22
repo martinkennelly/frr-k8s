@@ -24,6 +24,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
@@ -35,11 +36,14 @@ import (
 	"k8s.io/apimachinery/pkg/util/validation/field"
 
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	"github.com/go-kit/log/level"
 	frrk8sv1beta1 "github.com/metallb/frr-k8s/api/v1beta1"
@@ -68,6 +72,16 @@ type FRRConfigurationReconciler struct {
 	selectorCache      selectorValidationCache
 	AlwaysBlockCIDRS   []net.IPNet
 	DefaultLogLevel    logging.Level
+
+	// OVNScopedCacheEnabled turns on the default-off two-cache delivery
+	// prototype. FallbackCache must be set when it is enabled.
+	OVNScopedCacheEnabled bool
+	FallbackCache         cache.Cache
+	FallbackReader        client.Reader
+	NodeLabelKey          string
+	NodeLabelValue        string
+	primaryListOnce       sync.Once
+	fallbackListOnce      sync.Once
 }
 
 func (r *FRRConfigurationReconciler) ConversionStatus() (string, string) {
@@ -120,11 +134,16 @@ func (r *FRRConfigurationReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	}()
 
 	updates.Inc()
+	reconcileStart := time.Now()
+	defer func() {
+		frrConfigReconcileDuration.Observe(time.Since(reconcileStart).Seconds())
+	}()
 
 	configs := frrk8sv1beta1.FRRConfigurationList{}
 	// The cached objects are treated as immutable. configsForNode returns deep
 	// copies of the small matching subset before it reaches conversion code.
-	err := r.List(ctx, &configs, client.UnsafeDisableDeepCopy)
+	var err error
+	configs.Items, err = r.listConfigs(ctx)
 	if err != nil {
 		conversionResult = fmt.Sprintf("failed: %v", err)
 		return ctrl.Result{}, err
@@ -381,20 +400,62 @@ func (r *FRRConfigurationReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		},
 	}
 
-	return ctrl.NewControllerManagedBy(mgr).
+	controllerBuilder := ctrl.NewControllerManagedBy(mgr).
 		Watches(&frrk8sv1beta1.FRRConfiguration{},
 			// The controller is level driven, so we squash all the frrconfiguration changes to a single key.
 			// By doing this, the controller will throttle when there are a large amount of configurations generated
 			// at the same time.
 			handler.EnqueueRequestsFromMapFunc(reconcileRequestForFRRConfiguration),
+			builder.WithPredicates(frrConfigWatchPredicate("primary")),
 		).
 		For(&corev1.Node{}).
 		// Secret changes rebuild the same full configuration. Sharing the key
 		// coalesces bursts (including relists) instead of reconciling once per Secret.
 		Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(reconcileRequestForFRRConfiguration)).
 		Watches(&frrk8sv1beta1.FRRK8sConfiguration{}, &handler.EnqueueRequestForObject{}).
-		WithEventFilter(p).
-		Complete(r)
+		WithEventFilter(p)
+
+	if r.OVNScopedCacheEnabled {
+		if r.FallbackCache == nil {
+			return fmt.Errorf("OVN-scoped FRRConfiguration cache is enabled without a fallback cache")
+		}
+		controllerBuilder = controllerBuilder.WatchesRawSource(source.Kind(r.FallbackCache,
+			&frrk8sv1beta1.FRRConfiguration{},
+			handler.TypedEnqueueRequestsFromMapFunc(func(ctx context.Context, cfg *frrk8sv1beta1.FRRConfiguration) []reconcile.Request {
+				return reconcileRequestForFRRConfiguration(ctx, cfg)
+			}),
+			frrConfigWatchTypedPredicate[*frrk8sv1beta1.FRRConfiguration]("fallback")))
+	}
+
+	return controllerBuilder.Complete(r)
+}
+
+// frrConfigWatchPredicate counts watch events by cache source without
+// filtering them. WatchesRawSource ignores the controller-wide event filter,
+// so the fallback source receives its predicate directly.
+func frrConfigWatchPredicate(source string) predicate.Predicate {
+	return frrConfigWatchTypedPredicate[client.Object](source)
+}
+
+func frrConfigWatchTypedPredicate[T client.Object](source string) predicate.TypedPredicate[T] {
+	return predicate.TypedFuncs[T]{
+		CreateFunc: func(e event.TypedCreateEvent[T]) bool {
+			frrConfigWatchEvents.WithLabelValues(source, "create").Inc()
+			return true
+		},
+		UpdateFunc: func(e event.TypedUpdateEvent[T]) bool {
+			frrConfigWatchEvents.WithLabelValues(source, "update").Inc()
+			return true
+		},
+		DeleteFunc: func(e event.TypedDeleteEvent[T]) bool {
+			frrConfigWatchEvents.WithLabelValues(source, "delete").Inc()
+			return true
+		},
+		GenericFunc: func(e event.TypedGenericEvent[T]) bool {
+			frrConfigWatchEvents.WithLabelValues(source, "generic").Inc()
+			return true
+		},
+	}
 }
 
 // reconcileRequestForFRRConfiguration maps configuration and Secret events to one
