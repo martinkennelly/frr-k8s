@@ -20,14 +20,24 @@ type TransientError struct {
 
 func (e TransientError) Error() string { return e.Message }
 
+// Validate validates the existing configurations that apply to each node plus
+// the admission candidate. The last configuration of each list is the
+// admission candidate: an unpersisted candidate can share UID and generation
+// with a different candidate validated earlier (for example a denied UPDATE
+// retried with corrected content), so it must not use the per-generation
+// conversion cache.
 func Validate(resources ...client.ObjectList) error {
 	clusterResources := ClusterResources{
 		FRRConfigs: make([]v1beta1.FRRConfiguration, 0),
 	}
+	admissionCandidates := make([]int, 0)
 
 	for _, list := range resources {
 		if l, ok := list.(*v1beta1.FRRConfigurationList); ok {
 			clusterResources.FRRConfigs = append(clusterResources.FRRConfigs, l.Items...)
+			if len(l.Items) > 0 {
+				admissionCandidates = append(admissionCandidates, len(clusterResources.FRRConfigs)-1)
+			}
 		}
 	}
 
@@ -43,7 +53,7 @@ func Validate(resources ...client.ObjectList) error {
 		cache = nil
 	}
 
-	_, err := apiToFRRWithCache(clusterResources, []net.IPNet{}, cache)
+	_, err := apiToFRRWithAdmissionCandidates(clusterResources, []net.IPNet{}, cache, admissionCandidates)
 	return err
 }
 

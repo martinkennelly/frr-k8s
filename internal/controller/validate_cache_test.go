@@ -56,8 +56,34 @@ func validateUncached(cfgs []v1beta1.FRRConfiguration) error {
 	return err
 }
 
+// benignAdmissionCandidate is appended by validateCached so the
+// configurations under test are treated as the persisted population.
+// Validate bypasses the conversion cache for the last item of each list
+// because it is the admission candidate.
+func benignAdmissionCandidate() v1beta1.FRRConfiguration {
+	return v1beta1.FRRConfiguration{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       "admission-candidate",
+			Namespace:  "default",
+			UID:        types.UID("uid-admission-candidate"),
+			Generation: 1,
+		},
+		Spec: v1beta1.FRRConfigurationSpec{
+			BGP: v1beta1.BGPConfig{
+				Routers: []v1beta1.Router{{
+					ASN:       64512,
+					ID:        "192.0.2.254",
+					VRF:       "admission-candidate",
+					Neighbors: []v1beta1.Neighbor{{ASN: 64513, Address: "192.0.2.253"}},
+				}},
+			},
+		},
+	}
+}
+
 func validateCached(cfgs []v1beta1.FRRConfiguration) error {
-	list := &v1beta1.FRRConfigurationList{Items: cfgs}
+	withCandidate := append(deepCopyConfigs(cfgs), benignAdmissionCandidate())
+	list := &v1beta1.FRRConfigurationList{Items: withCandidate}
 	return Validate(list)
 }
 
@@ -363,6 +389,7 @@ func benchmarkValidateConfigs(b *testing.B, configsPerNode int, stream bool) {
 		configs = append(configs, cfg)
 	}
 	list := &v1beta1.FRRConfigurationList{Items: configs}
+	candidate := benignAdmissionCandidate()
 
 	b.ReportAllocs()
 	b.ResetTimer()
@@ -372,6 +399,8 @@ func benchmarkValidateConfigs(b *testing.B, configsPerNode int, stream bool) {
 			fresh := a049CacheTestConfig(fmt.Sprintf("fresh-%d", i), fmt.Sprintf("uid-fresh-%d-%d", configsPerNode, i), 1)
 			list.Items = append(configs, fresh)
 			i++
+		} else {
+			list.Items = append(configs, candidate)
 		}
 		if err := Validate(list); err != nil {
 			b.Fatalf("validation failed: %v", err)

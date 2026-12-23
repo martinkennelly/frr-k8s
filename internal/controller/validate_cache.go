@@ -62,8 +62,8 @@ func conversionCacheEligible(cfg v1beta1.FRRConfiguration) bool {
 	return true
 }
 
-func cachedConversion(cfg v1beta1.FRRConfiguration, alwaysBlock []frr.IncomingFilter, secrets map[string]corev1.Secret, cache *conversionCache) *convertedConfig {
-	if cache == nil || !conversionCacheEligible(cfg) {
+func cachedConversion(cfg v1beta1.FRRConfiguration, alwaysBlock []frr.IncomingFilter, secrets map[string]corev1.Secret, cache *conversionCache, admissionCandidate bool) *convertedConfig {
+	if admissionCandidate || cache == nil || !conversionCacheEligible(cfg) {
 		return convertConfig(cfg, alwaysBlock, secrets)
 	}
 	key := conversionCacheKey{uid: string(cfg.UID), generation: cfg.Generation}
