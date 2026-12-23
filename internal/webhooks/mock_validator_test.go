@@ -42,6 +42,7 @@ func (m *mockValidator) Validate(objects ...client.ObjectList) error {
 type webhookStartupCache struct {
 	cache.Cache
 	nodes, configs bool
+	configInformer cache.Informer
 	wait           func(context.Context) bool
 }
 
@@ -51,6 +52,9 @@ func (c *webhookStartupCache) GetInformer(_ context.Context, obj client.Object, 
 		c.nodes = true
 	case *v1beta1.FRRConfiguration:
 		c.configs = true
+		if c.configInformer != nil {
+			return c.configInformer, nil
+		}
 	}
 	return nil, nil
 }

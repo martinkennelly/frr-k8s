@@ -40,6 +40,10 @@ const (
 
 type FRRConfigValidator struct {
 	ClusterResourceNamespace string
+	// HostnameIndexEnabled enables the hostname index on the existing
+	// FRRConfiguration informer. When false, admission keeps the full-list
+	// validation path.
+	HostnameIndexEnabled bool
 
 	client  client.Client
 	decoder admission.Decoder
@@ -53,8 +57,14 @@ func (v *FRRConfigValidator) SetupWebhookWithManager(ctx context.Context, mgr ct
 	if _, err := mgr.GetCache().GetInformer(ctx, &corev1.Node{}, cache.BlockUntilSynced(false)); err != nil {
 		return err
 	}
-	if _, err := mgr.GetCache().GetInformer(ctx, &v1beta1.FRRConfiguration{}, cache.BlockUntilSynced(false)); err != nil {
+	frrConfigInformer, err := mgr.GetCache().GetInformer(ctx, &v1beta1.FRRConfiguration{}, cache.BlockUntilSynced(false))
+	if err != nil {
 		return err
+	}
+	if v.HostnameIndexEnabled {
+		if err := registerHostnameIndex(frrConfigInformer); err != nil {
+			return err
+		}
 	}
 	if !mgr.GetCache().WaitForCacheSync(ctx) {
 		return fmt.Errorf("failed to sync webhook caches: %w", ctx.Err())
@@ -76,6 +86,7 @@ func (v *FRRConfigValidator) SetupWebhookWithManager(ctx context.Context, mgr ct
 func (v *FRRConfigValidator) Handle(ctx context.Context, req admission.Request) (resp admission.Response) {
 	var config v1beta1.FRRConfiguration
 	var oldConfig v1beta1.FRRConfiguration
+	var oldConfigPtr *v1beta1.FRRConfiguration
 	if req.Operation == v1.Delete {
 		if err := v.decoder.DecodeRaw(req.OldObject, &config); err != nil {
 			return admission.Errored(http.StatusBadRequest, err)
@@ -88,6 +99,7 @@ func (v *FRRConfigValidator) Handle(ctx context.Context, req admission.Request) 
 			if err := v.decoder.DecodeRaw(req.OldObject, &oldConfig); err != nil {
 				return admission.Errored(http.StatusBadRequest, err)
 			}
+			oldConfigPtr = &oldConfig
 		}
 	}
 
@@ -97,7 +109,7 @@ func (v *FRRConfigValidator) Handle(ctx context.Context, req admission.Request) 
 	case v1.Create:
 		warnings, err = validateConfigCreate(&config)
 	case v1.Update:
-		warnings, err = validateConfigUpdate(&config)
+		warnings, err = validateConfigUpdateWithOld(&config, oldConfigPtr)
 	case v1.Delete:
 		warnings, err = validateConfigDelete(&config)
 	}
@@ -147,11 +159,25 @@ func validateConfigUpdate(frrConfig *v1beta1.FRRConfiguration) ([]string, error)
 	return validateConfig(frrConfig)
 }
 
+// validateConfigUpdateWithOld validates an update using the admission old
+// object for graceful-restart warnings. The cached same-name object may be
+// stale or absent after a hostname change.
+func validateConfigUpdateWithOld(frrConfig, oldConfig *v1beta1.FRRConfiguration) ([]string, error) {
+	level.Debug(Logger).Log("webhook", "frrconfiguration", "action", "update", "name", frrConfig.Name, "namespace", frrConfig.Namespace)
+	defer level.Debug(Logger).Log("webhook", "frrconfiguration", "action", "end update", "name", frrConfig.Name, "namespace", frrConfig.Namespace)
+
+	return validateConfigWithOld(frrConfig, oldConfig)
+}
+
 func validateConfigDelete(_ *v1beta1.FRRConfiguration) ([]string, error) {
 	return []string{}, nil
 }
 
 func validateConfig(frrConfig *v1beta1.FRRConfiguration) ([]string, error) {
+	return validateConfigWithOld(frrConfig, nil)
+}
+
+func validateConfigWithOld(frrConfig, oldConfig *v1beta1.FRRConfiguration) ([]string, error) {
 	var warnings []string
 
 	selector, err := getCachedSelector(frrConfig.Spec.NodeSelector)
@@ -168,12 +194,19 @@ func validateConfig(frrConfig *v1beta1.FRRConfiguration) ([]string, error) {
 		warnings = append(warnings, "disableMP is deprecated, is ignored and will be removed in a future release")
 	}
 
-	existingFRRConfigurations, err := getFRRConfigurations()
+	matchingNodes := matchingNodesFor(selector, existingNodes)
+
+	var existingFRRConfigurations *v1beta1.FRRConfigurationList
+	if hostnameIndexer != nil {
+		existingFRRConfigurations, err = getIndexedFRRConfigurations(matchingNodes)
+	} else {
+		existingFRRConfigurations, err = getFRRConfigurations()
+	}
 	if err != nil {
 		return warnings, fmt.Errorf("%w: listing configurations: %w", errValidationInputs, err)
 	}
 
-	matchingNodes, groupingWarnings := configsPerMatchingNode(frrConfig, selector, existingNodes, existingFRRConfigurations)
+	matchingNodes, groupingWarnings := configsForMatchingNodes(frrConfig, oldConfig, matchingNodes, existingFRRConfigurations)
 	warnings = append(warnings, groupingWarnings...)
 
 	for _, n := range matchingNodes {
@@ -186,13 +219,8 @@ func validateConfig(frrConfig *v1beta1.FRRConfiguration) ([]string, error) {
 	return warnings, nil
 }
 
-// configsPerMatchingNode returns, for every node selected by frrConfig, the
-// existing configurations that apply to that node followed by frrConfig itself,
-// plus any warnings implied by replacing an existing configuration of the same
-// name.
-func configsPerMatchingNode(frrConfig *v1beta1.FRRConfiguration, nodeSelector labels.Selector, existingNodes []corev1.Node, existingConfigs *v1beta1.FRRConfigurationList) ([]nodeAndConfigs, []string) {
-	var warnings []string
-
+// matchingNodesFor returns the nodes selected by nodeSelector.
+func matchingNodesFor(nodeSelector labels.Selector, existingNodes []corev1.Node) []nodeAndConfigs {
 	var matchingNodes []nodeAndConfigs
 	for _, n := range existingNodes {
 		if nodeSelector.Matches(labels.Set(n.Labels)) {
@@ -203,6 +231,32 @@ func configsPerMatchingNode(frrConfig *v1beta1.FRRConfiguration, nodeSelector la
 			})
 		}
 	}
+	return matchingNodes
+}
+
+// configsForMatchingNodes returns, for every selected node, the existing
+// configurations that apply to that node followed by frrConfig itself. The
+// full selector fan-out is the semantic authority for both the indexed and
+// full-list paths.
+func configsForMatchingNodes(frrConfig, oldConfig *v1beta1.FRRConfiguration, matchingNodes []nodeAndConfigs, existingConfigs *v1beta1.FRRConfigurationList) ([]nodeAndConfigs, []string) {
+	var warnings []string
+
+	// Use the admission old object for graceful-restart warnings on update.
+	// Fall back to the cached same-name object for creates and for callers
+	// that do not have an admission old object.
+	warningOld := oldConfig
+	if warningOld == nil {
+		for _, cfg := range existingConfigs.Items {
+			if cfg.Name == frrConfig.Name {
+				old := cfg
+				warningOld = &old
+				break
+			}
+		}
+	}
+	if warningOld != nil && len(matchingNodes) > 0 {
+		warnings = append(warnings, gracefulRestartChangeWarnings(*warningOld, *frrConfig)...)
+	}
 
 	// Resolve each existing config's node selector once and fan it out over the
 	// nodes it matches. Resolving per node re-derives the selector for every
@@ -210,12 +264,8 @@ func configsPerMatchingNode(frrConfig *v1beta1.FRRConfiguration, nodeSelector la
 	// by the node count on every admission.
 	for _, cfg := range existingConfigs.Items {
 		if cfg.Name == frrConfig.Name {
-			// shouldn't happen for creates as it would be considered an update, and in any case
-			// we add the updated one at the end because for updates we don't want the old and updated resources
-			// to be considered together.
-			if len(matchingNodes) > 0 {
-				warnings = append(warnings, gracefulRestartChangeWarnings(cfg, *frrConfig)...)
-			}
+			// The updated object is appended below; old and new must not be
+			// validated together.
 			continue
 		}
 
@@ -237,6 +287,15 @@ func configsPerMatchingNode(frrConfig *v1beta1.FRRConfiguration, nodeSelector la
 	}
 
 	return matchingNodes, warnings
+}
+
+// configsPerMatchingNode returns, for every node selected by frrConfig, the
+// existing configurations that apply to that node followed by frrConfig itself,
+// plus any warnings implied by replacing an existing configuration of the same
+// name. It is kept for callers that already have a full configuration list.
+func configsPerMatchingNode(frrConfig *v1beta1.FRRConfiguration, nodeSelector labels.Selector, existingNodes []corev1.Node, existingConfigs *v1beta1.FRRConfigurationList) ([]nodeAndConfigs, []string) {
+	matchingNodes := matchingNodesFor(nodeSelector, existingNodes)
+	return configsForMatchingNodes(frrConfig, nil, matchingNodes, existingConfigs)
 }
 
 // gracefulRestartChangeWarnings reports a graceful restart change that only

@@ -18,6 +18,8 @@ import (
 	v1core "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	toolscache "k8s.io/client-go/tools/cache"
+	ctrlcache "sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 )
@@ -32,16 +34,23 @@ var existingConfig = v1beta1.FRRConfiguration{
 }
 
 func TestWebhookRegistrationRequiresCacheSync(t *testing.T) {
+	previousIndexer := hostnameIndexer
+	t.Cleanup(func() { hostnameIndexer = previousIndexer })
+
 	tests := []struct {
-		name    string
-		synced  bool
-		wantErr error
+		name          string
+		synced        bool
+		hostnameIndex bool
+		wantErr       error
 	}{
 		{name: "cache sync completed", synced: true},
 		{name: "cache sync canceled", wantErr: context.Canceled},
+		{name: "hostname index enabled", synced: true, hostnameIndex: true},
+		{name: "hostname index explicitly disabled", synced: true, hostnameIndex: false},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
+			hostnameIndexer = nil
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			mux := http.NewServeMux()
@@ -55,12 +64,19 @@ func TestWebhookRegistrationRequiresCacheSync(t *testing.T) {
 				}
 			}
 			waited := false
-			c := &webhookStartupCache{}
+			var configInformer ctrlcache.Informer
+			if test.hostnameIndex {
+				configInformer = toolscache.NewSharedIndexInformer(&toolscache.ListWatch{}, &v1beta1.FRRConfiguration{}, 0, toolscache.Indexers{})
+			}
+			c := &webhookStartupCache{configInformer: configInformer}
 			c.wait = func(context.Context) bool {
 				waited = true
 				checkHandlers(false)
 				if !c.nodes || !c.configs {
 					t.Fatal("Node and FRRConfiguration informers must be registered before waiting")
+				}
+				if (hostnameIndexer != nil) != test.hostnameIndex {
+					t.Fatalf("hostname index registered=%t, want %t", hostnameIndexer != nil, test.hostnameIndex)
 				}
 				if !test.synced {
 					cancel()
@@ -68,7 +84,7 @@ func TestWebhookRegistrationRequiresCacheSync(t *testing.T) {
 				return test.synced
 			}
 			mgr := &webhookStartupManager{cache: c, server: webhook.NewServer(webhook.Options{WebhookMux: mux})}
-			err := (&FRRConfigValidator{}).SetupWebhookWithManager(ctx, mgr)
+			err := (&FRRConfigValidator{HostnameIndexEnabled: test.hostnameIndex}).SetupWebhookWithManager(ctx, mgr)
 			if !waited {
 				t.Fatal("setup did not wait for cache sync")
 			}
@@ -76,6 +92,9 @@ func TestWebhookRegistrationRequiresCacheSync(t *testing.T) {
 				t.Fatalf("setup error=%v, want %v", err, test.wantErr)
 			}
 			checkHandlers(test.synced)
+			if (hostnameIndexer != nil) != test.hostnameIndex {
+				t.Fatalf("hostname index registered=%t after setup, want %t", hostnameIndexer != nil, test.hostnameIndex)
+			}
 		})
 	}
 }
