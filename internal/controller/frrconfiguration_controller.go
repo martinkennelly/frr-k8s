@@ -65,6 +65,7 @@ type FRRConfigurationReconciler struct {
 	conversionResult   string
 	conversionRevision string
 	conversionResMutex sync.Mutex
+	selectorCache      selectorValidationCache
 	AlwaysBlockCIDRS   []net.IPNet
 	DefaultLogLevel    logging.Level
 }
@@ -144,6 +145,7 @@ func (r *FRRConfigurationReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	level.Debug(l).Log("controller", "FRRConfigurationReconciler", "log level FRR", logLevel)
 
 	if len(configs.Items) == 0 {
+		r.selectorCache.clear()
 		err := r.applyEmptyConfig(logLevel)
 		if err != nil {
 			updateErrors.Inc()
@@ -160,7 +162,7 @@ func (r *FRRConfigurationReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		return ctrl.Result{}, err
 	}
 
-	cfgs, err := configsForNode(configs.Items, thisNode.Labels)
+	cfgs, err := configsForNodeWithCache(configs.Items, thisNode.Labels, &r.selectorCache)
 	if err != nil {
 		updateErrors.Inc()
 		configStale.Set(1)
@@ -235,10 +237,101 @@ func (r *FRRConfigurationReconciler) applyEmptyConfig(logLevel logging.Level) er
 // configsForNode filters the given FRRConfigurations such that only the ones matching the given labels are returned.
 // This also validates that the configuration objects have a valid nodeSelector.
 func configsForNode(cfgs []frrk8sv1beta1.FRRConfiguration, nodeLabels map[string]string) ([]frrk8sv1beta1.FRRConfiguration, error) {
+	return configsForNodeWithCache(cfgs, nodeLabels, nil)
+}
+
+// selectorValidationKey identifies one incarnation of a configuration. The
+// UID distinguishes delete/recreate cycles that reuse a namespace/name.
+type selectorValidationKey struct {
+	namespace string
+	name      string
+	uid       types.UID
+}
+
+type selectorValidationEntry struct {
+	generation int64
+	epoch      uint64
+	err        error
+}
+
+// selectorValidationCache memoizes nodeSelector validation. Validation only
+// depends on spec.nodeSelector, and the API server bumps Generation whenever
+// the spec changes, so (UID, Generation) is a complete cache key. Matching is
+// still evaluated for every configuration on every reconcile.
+type selectorValidationCache struct {
+	mu      sync.Mutex
+	epoch   uint64
+	entries map[selectorValidationKey]selectorValidationEntry
+	// validateFn is overridable in tests to count validation calls.
+	validateFn func(*metav1.LabelSelector) error
+}
+
+func (c *selectorValidationCache) validate(cfg *frrk8sv1beta1.FRRConfiguration) error {
+	key := selectorValidationKey{namespace: cfg.Namespace, name: cfg.Name, uid: cfg.UID}
+	if entry, ok := c.entries[key]; ok && entry.generation == cfg.Generation {
+		entry.epoch = c.epoch
+		c.entries[key] = entry
+		return entry.err
+	}
+
+	validate := c.validateFn
+	if validate == nil {
+		validate = validateNodeSelector
+	}
+	err := validate(&cfg.Spec.NodeSelector)
+	c.entries[key] = selectorValidationEntry{generation: cfg.Generation, epoch: c.epoch, err: err}
+	return err
+}
+
+func (c *selectorValidationCache) clear() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	clear(c.entries)
+}
+
+// configsForNodeWithCache is configsForNode with validation memoized across
+// reconciles. A nil cache preserves the original validate-every-time behavior.
+func configsForNodeWithCache(cfgs []frrk8sv1beta1.FRRConfiguration, nodeLabels map[string]string, cache *selectorValidationCache) ([]frrk8sv1beta1.FRRConfiguration, error) {
+	if cache == nil {
+		return filterConfigsForNode(cfgs, nodeLabels, nil)
+	}
+
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	if cache.entries == nil {
+		cache.entries = make(map[selectorValidationKey]selectorValidationEntry, len(cfgs))
+	}
+	cache.epoch++
+
+	valid, err := filterConfigsForNode(cfgs, nodeLabels, cache.validate)
+	if err != nil {
+		// Keep the previous entries: an invalid configuration must not force
+		// revalidation of every unchanged configuration on the next retry.
+		return nil, err
+	}
+	// A successful pass touches every live entry, so entries can only be
+	// stale when the cache holds more keys than the current list.
+	if len(cache.entries) > len(cfgs) {
+		for key, entry := range cache.entries {
+			if entry.epoch != cache.epoch {
+				delete(cache.entries, key)
+			}
+		}
+	}
+	return valid, nil
+}
+
+func filterConfigsForNode(cfgs []frrk8sv1beta1.FRRConfiguration, nodeLabels map[string]string, validate func(*frrk8sv1beta1.FRRConfiguration) error) ([]frrk8sv1beta1.FRRConfiguration, error) {
 	valid := []frrk8sv1beta1.FRRConfiguration{}
 	for i := range cfgs {
 		cfg := &cfgs[i]
-		if err := validateNodeSelector(&cfg.Spec.NodeSelector); err != nil {
+		var err error
+		if validate != nil {
+			err = validate(cfg)
+		} else {
+			err = validateNodeSelector(&cfg.Spec.NodeSelector)
+		}
+		if err != nil {
 			return nil, fmt.Errorf("could not parse nodeSelector for FRRConfiguration %s/%s, err: %w", cfg.Namespace, cfg.Name, err)
 		}
 		matches, err := nodeSelectorMatches(&cfg.Spec.NodeSelector, nodeLabels)
