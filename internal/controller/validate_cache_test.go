@@ -150,9 +150,30 @@ func TestAPIFRRConversionCacheEquivalence(t *testing.T) {
 	// Same VRF and neighbor address forces router/neighbor/EVPN merges.
 	configs[1].Spec.BGP.Routers[0].Neighbors[0].Address = "192.0.2.2"
 	configs[2].Spec.BGP.Routers[0].Neighbors[0].Address = "192.0.2.3"
+	configs[2].Spec.Raw = v1beta1.RawConfig{Config: "log stdout"}
+	configs[2].Spec.BGP.Routers[0].Imports = []v1beta1.Import{{VRF: "blue"}}
+	configs[2].Spec.BGP.Routers[0].EVPN.L3VNI = &v1beta1.L3VNI{
+		VNI: 200,
+		VNIProperties: v1beta1.VNIProperties{
+			RD:        "65001:200",
+			ImportRTs: []v1beta1.ImportRouteTarget{"65001:200"},
+			ExportRTs: []v1beta1.ExportRouteTarget{"65001:200"},
+		},
+		AdvertisePrefixes: []v1beta1.AdvertisePrefixType{v1beta1.AdvertisePrefixUnicast},
+	}
+	configs[2].Spec.BGP.Routers[0].Neighbors[0].ToReceive = v1beta1.Receive{
+		Allowed: v1beta1.AllowedInPrefixes{
+			Prefixes: []v1beta1.PrefixSelector{{Prefix: "198.51.100.0/24", LE: 32, GE: 24}},
+			Mode:     v1beta1.AllowRestricted,
+		},
+	}
 
 	resources := ClusterResources{FRRConfigs: deepCopyConfigs(configs)}
+	resourcesBefore := ClusterResources{FRRConfigs: deepCopyConfigs(configs)}
 	want, wantErr := apiToFRR(resources, nil)
+	if !reflect.DeepEqual(resources.FRRConfigs, resourcesBefore.FRRConfigs) {
+		t.Fatal("apiToFRR mutated its input configurations")
+	}
 	for i := range 2 {
 		got, gotErr := apiToFRRWithCache(ClusterResources{FRRConfigs: deepCopyConfigs(configs)}, nil, validationConversionCache)
 		if (gotErr == nil) != (wantErr == nil) || (gotErr != nil && gotErr.Error() != wantErr.Error()) {
@@ -222,8 +243,30 @@ func TestValidateDoesNotMutateInputs(t *testing.T) {
 	peer := a049CacheTestConfig("peer", "uid-mutation-peer", 1)
 	peer.Spec.BGP.Routers[0].Neighbors[0].Password = "resolved-password"
 
+	rich := a049CacheTestConfig("rich", "uid-mutation-rich", 1)
+	rich.Spec.Raw = v1beta1.RawConfig{Config: "log stdout"}
+	rich.Spec.BGP.Routers[0].Imports = []v1beta1.Import{{VRF: "blue"}}
+	rich.Spec.BGP.Routers[0].EVPN = &v1beta1.EVPNConfig{
+		AdvertiseVNIs: ptr.To(v1beta1.VNIAdvertisementAll),
+		L2VNIs: []v1beta1.L2VNI{{
+			VNI: 100,
+			VNIProperties: v1beta1.VNIProperties{
+				RD:        "65001:100",
+				ImportRTs: []v1beta1.ImportRouteTarget{"65001:100"},
+				ExportRTs: []v1beta1.ExportRouteTarget{"65001:100"},
+			},
+		}},
+	}
+	rich.Spec.BGP.Routers[0].Neighbors[0].ToReceive = v1beta1.Receive{
+		Allowed: v1beta1.AllowedInPrefixes{
+			Prefixes: []v1beta1.PrefixSelector{{Prefix: "198.51.100.0/24", LE: 32, GE: 24}},
+			Mode:     v1beta1.AllowRestricted,
+		},
+	}
+
 	for _, cfgs := range [][]v1beta1.FRRConfiguration{
 		{a049CacheTestConfig("plain", "uid-mutation-plain", 1)},
+		{rich},
 		{withSecret, peer},
 	} {
 		original := deepCopyConfigs(cfgs)
