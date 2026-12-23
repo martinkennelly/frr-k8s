@@ -43,6 +43,15 @@ func apiToFRR(resources ClusterResources, alwaysBlock []net.IPNet) (*frr.Config,
 // cache is non-nil, the per-configuration conversion is memoized by
 // (UID, generation). Cross-configuration checks and merges always run.
 func apiToFRRWithCache(resources ClusterResources, alwaysBlock []net.IPNet, cache *conversionCache) (*frr.Config, error) {
+	return apiToFRRWithAdmissionCandidates(resources, alwaysBlock, cache, nil)
+}
+
+// apiToFRRWithAdmissionCandidates is apiToFRRWithCache with the flattened
+// indexes of unpersisted admission candidates. Candidates bypass the
+// conversion cache: an unpersisted candidate can share UID/generation with a
+// different candidate validated earlier, so (UID, generation) does not
+// identify its content.
+func apiToFRRWithAdmissionCandidates(resources ClusterResources, alwaysBlock []net.IPNet, cache *conversionCache, admissionCandidates []int) (*frr.Config, error) {
 	// The conversion cache is only valid for the validation path, where
 	// alwaysBlock and password secrets are empty.
 	if len(alwaysBlock) != 0 || len(resources.PasswordSecrets) != 0 {
@@ -57,8 +66,13 @@ func apiToFRRWithCache(resources ClusterResources, alwaysBlock []net.IPNet, cach
 	routersForVRF := map[string]*frr.RouterConfig{}
 	bfdProfilesAllConfigs := map[string]*frr.BFDProfile{}
 	alwaysBlockFRR := alwaysBlockToFRR(alwaysBlock)
-	for _, cfg := range resources.FRRConfigs {
-		converted := cachedConversion(cfg, alwaysBlockFRR, resources.PasswordSecrets, cache)
+	candidatePos := 0
+	for i, cfg := range resources.FRRConfigs {
+		isAdmissionCandidate := candidatePos < len(admissionCandidates) && i == admissionCandidates[candidatePos]
+		if isAdmissionCandidate {
+			candidatePos++
+		}
+		converted := cachedConversion(cfg, alwaysBlockFRR, resources.PasswordSecrets, cache, isAdmissionCandidate)
 		if converted.raw != nil {
 			rawConfigs = append(rawConfigs, *converted.raw)
 		}
