@@ -27,13 +27,45 @@ func Validate(resources ...client.ObjectList) error {
 
 	for _, list := range resources {
 		if l, ok := list.(*v1beta1.FRRConfigurationList); ok {
-			clusterResources.FRRConfigs = append(clusterResources.FRRConfigs, l.DeepCopy().Items...)
+			clusterResources.FRRConfigs = append(clusterResources.FRRConfigs, l.Items...)
 		}
 	}
-	resetSecrets(clusterResources.FRRConfigs)
 
-	_, err := apiToFRR(clusterResources, []net.IPNet{})
+	// resetSecrets only mutates neighbors that reference a secret. When no
+	// configuration does, the informer objects can be validated read-only and
+	// the full deep copy is unnecessary.
+	cache := validationConversionCache
+	if hasSecretReferences(clusterResources.FRRConfigs) {
+		clusterResources.FRRConfigs = deepCopyConfigs(clusterResources.FRRConfigs)
+		resetSecrets(clusterResources.FRRConfigs)
+		// resetSecrets resolves passwords across configurations, so the
+		// per-generation conversion cache is not valid for this pass.
+		cache = nil
+	}
+
+	_, err := apiToFRRWithCache(clusterResources, []net.IPNet{}, cache)
 	return err
+}
+
+func hasSecretReferences(cfgs []v1beta1.FRRConfiguration) bool {
+	for _, cfg := range cfgs {
+		for _, r := range cfg.Spec.BGP.Routers {
+			for _, n := range r.Neighbors {
+				if n.PasswordSecret.Name != "" {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func deepCopyConfigs(cfgs []v1beta1.FRRConfiguration) []v1beta1.FRRConfiguration {
+	out := make([]v1beta1.FRRConfiguration, len(cfgs))
+	for i := range cfgs {
+		cfgs[i].DeepCopyInto(&out[i])
+	}
+	return out
 }
 
 // Resets secret references for validation, where their values are unknown.
