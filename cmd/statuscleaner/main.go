@@ -79,6 +79,7 @@ type params struct {
 	tlsCipherSuites               string
 	tlsCurvePreferences           string
 	tlsMinVersion                 string
+	enableWebhookHostnameIndex    bool
 }
 
 func main() {
@@ -96,6 +97,7 @@ func main() {
 	flag.StringVar(&params.tlsCipherSuites, "tls-cipher-suites", "", "Comma-separated list of TLS cipher suites. If empty, uses Go defaults.")
 	flag.StringVar(&params.tlsCurvePreferences, "tls-curve-preferences", "", "Comma-separated list of numeric CurveID values (see https://pkg.go.dev/crypto/tls#CurveID). If empty, uses Go defaults.")
 	flag.StringVar(&params.tlsMinVersion, "tls-min-version", "", "Minimum TLS version (VersionTLS12 or VersionTLS13). If empty, defaults to VersionTLS13.")
+	flag.BoolVar(&params.enableWebhookHostnameIndex, "enable-webhook-hostname-index", false, "Enable the default-off hostname index for FRRConfiguration admission validation. The full selector fan-out remains the semantic authority.")
 	opts := zap.Options{
 		Development: true,
 	}
@@ -190,7 +192,7 @@ func main() {
 	go func() {
 		<-startListeners
 
-		if err := setupWebhook(ctx, mgr); err != nil {
+		if err := setupWebhook(ctx, mgr, params.enableWebhookHostnameIndex); err != nil {
 			if errors.Is(err, context.Canceled) {
 				return
 			}
@@ -313,7 +315,7 @@ func setupCertRotation(notifyFinished chan struct{}, mgr manager.Manager,
 	return nil
 }
 
-func setupWebhook(ctx context.Context, mgr manager.Manager) error {
+func setupWebhook(ctx context.Context, mgr manager.Manager, hostnameIndexEnabled bool) error {
 	logger := logging.GetLogger()
 	level.Info(logger).Log("op", "startup", "action", "webhooks enabled")
 
@@ -323,5 +325,5 @@ func setupWebhook(ctx context.Context, mgr manager.Manager) error {
 	webhooks.WebhookClient = mgr.GetCache()
 	webhooks.Validate = controller.Validate
 
-	return (&webhooks.FRRConfigValidator{}).SetupWebhookWithManager(ctx, mgr)
+	return (&webhooks.FRRConfigValidator{HostnameIndexEnabled: hostnameIndexEnabled}).SetupWebhookWithManager(ctx, mgr)
 }
