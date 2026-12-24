@@ -97,7 +97,7 @@ func main() {
 	flag.StringVar(&params.tlsCipherSuites, "tls-cipher-suites", "", "Comma-separated list of TLS cipher suites. If empty, uses Go defaults.")
 	flag.StringVar(&params.tlsCurvePreferences, "tls-curve-preferences", "", "Comma-separated list of numeric CurveID values (see https://pkg.go.dev/crypto/tls#CurveID). If empty, uses Go defaults.")
 	flag.StringVar(&params.tlsMinVersion, "tls-min-version", "", "Minimum TLS version (VersionTLS12 or VersionTLS13). If empty, defaults to VersionTLS13.")
-	flag.BoolVar(&params.enableWebhookHostnameIndex, "enable-webhook-hostname-index", false, "Enable the default-off hostname index for FRRConfiguration admission validation. The full selector fan-out remains the semantic authority.")
+	flag.BoolVar(&params.enableWebhookHostnameIndex, "enable-webhook-hostname-index", true, "Enable the default-off hostname index for FRRConfiguration admission validation. The full selector fan-out remains the semantic authority.")
 	opts := zap.Options{
 		Development: true,
 	}
