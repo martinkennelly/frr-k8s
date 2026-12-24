@@ -95,6 +95,8 @@ func hashRouterID() (string, error) {
 
 var failureTimeout = time.Second * 5
 
+var pollStatusInterval = 30 * time.Second
+
 func NewFRR(ctx context.Context, onStatusChanged StatusChanged, debounceTimeout time.Duration) (*FRR, error) {
 	l := logging.GetLogger()
 	res := &FRR{
@@ -124,33 +126,12 @@ func (f *FRR) GetStatus() Status {
 }
 
 func (f *FRR) pollStatus(ctx context.Context) {
-	l := logging.GetLogger()
-	var tickerIntervals = 30 * time.Second
-	ticker := time.NewTicker(tickerIntervals)
+	ticker := time.NewTicker(pollStatusInterval)
 	go func() {
 		for {
 			select {
 			case <-ticker.C:
-				status, err := fetchStatus()
-				if err != nil {
-					// This doesn't mean the reload failed, but
-					// that we were not able to fetch the status
-					level.Error(l).Log("op", "fetch status", "error", err)
-					break
-				}
-				if status.updateTime == f.Status.updateTime {
-					break
-				}
-				if status.LastReloadResult != ReloadSuccess {
-					level.Error(l).Log("op", "fetch status", "lastReloadResult", "failed")
-					f.reloadConfig <- reloadEvent{useOld: true}
-				}
-				f.Lock()
-				f.Status = status
-				f.Unlock()
-				if f.onStatusChanged != nil {
-					f.onStatusChanged()
-				}
+				f.pollStatusOnce()
 			case <-ctx.Done():
 				return
 			}
@@ -158,7 +139,36 @@ func (f *FRR) pollStatus(ctx context.Context) {
 	}()
 }
 
-const (
+// pollStatusOnce fetches the reloader status and publishes it when the
+// status timestamp changes. An unchanged timestamp means the reloader has
+// not completed a new attempt, so the previous result is left untouched:
+// a reloader that dies mid-apply therefore leaves the prior success
+// published and does not trigger a retry.
+func (f *FRR) pollStatusOnce() {
+	l := logging.GetLogger()
+	status, err := fetchStatus()
+	if err != nil {
+		// This doesn't mean the reload failed, but
+		// that we were not able to fetch the status
+		level.Error(l).Log("op", "fetch status", "error", err)
+		return
+	}
+	if status.updateTime == f.Status.updateTime {
+		return
+	}
+	if status.LastReloadResult != ReloadSuccess {
+		level.Error(l).Log("op", "fetch status", "lastReloadResult", "failed")
+		f.reloadConfig <- reloadEvent{useOld: true}
+	}
+	f.Lock()
+	f.Status = status
+	f.Unlock()
+	if f.onStatusChanged != nil {
+		f.onStatusChanged()
+	}
+}
+
+var (
 	statusFileName    = "/etc/frr_reloader/.status"
 	runningConfig     = "/etc/frr_reloader/running-config"
 	lastAppliedResult = "/etc/frr_reloader/last-error"
