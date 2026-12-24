@@ -61,6 +61,48 @@ type RouterConfig struct {
 	EVPN         *EVPNConfig
 }
 
+// HasIPv4 reports whether the router has any IPv4 unicast configuration that
+// can use routes imported from another VRF.
+func (r *RouterConfig) HasIPv4() bool {
+	// EVPN and user-provided extra config may use either family in ways the
+	// structured fields do not describe, so keep the historical behavior.
+	if r.EVPN != nil {
+		return true
+	}
+	if len(r.IPV4Prefixes) > 0 {
+		return true
+	}
+	for _, n := range r.Neighbors {
+		if n.IPFamily != ipfamily.IPv4 && n.IPFamily != ipfamily.DualStack {
+			continue
+		}
+		if len(n.AddressFamilies) == 0 || slices.Contains(n.AddressFamilies, string(v1beta1.AddressFamilyUnicast)) {
+			return true
+		}
+	}
+	return false
+}
+
+// HasIPv6 reports whether the router has any IPv6 unicast configuration that
+// can use routes imported from another VRF.
+func (r *RouterConfig) HasIPv6() bool {
+	if r.EVPN != nil {
+		return true
+	}
+	if len(r.IPV6Prefixes) > 0 {
+		return true
+	}
+	for _, n := range r.Neighbors {
+		if n.IPFamily != ipfamily.IPv6 && n.IPFamily != ipfamily.DualStack {
+			continue
+		}
+		if len(n.AddressFamilies) == 0 || slices.Contains(n.AddressFamilies, string(v1beta1.AddressFamilyUnicast)) {
+			return true
+		}
+	}
+	return false
+}
+
 type BFDProfile struct {
 	Name             string
 	ReceiveInterval  *uint32
