@@ -44,16 +44,20 @@ router bgp {{$r.MyASN}}{{ if $r.VRF }} vrf {{$r.VRF}}{{end}}
   bgp router-id {{$r.RouterID}}
 {{- end }}
 {{- if gt (len .ImportVRFs) 0}}
+{{- if or .HasIPv4 $.ExtraConfig}}
   address-family ipv4 unicast
 {{- range .ImportVRFs }}
     import vrf {{.}}
 {{- end}}
   exit-address-family
+{{- end}}
+{{- if or .HasIPv6 $.ExtraConfig}}
   address-family ipv6 unicast
 {{- range .ImportVRFs }}
     import vrf {{.}}
 {{- end}}
   exit-address-family
+{{- end}}
 {{- end}}
 
 {{- range .Neighbors }}
