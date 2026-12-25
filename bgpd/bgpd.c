@@ -87,6 +87,8 @@ DEFINE_QOBJ_TYPE(peer);
 DEFINE_HOOK(bgp_inst_delete, (struct bgp *bgp), (bgp));
 DEFINE_HOOK(bgp_instance_state, (struct bgp *bgp), (bgp));
 DEFINE_HOOK(bgp_routerid_update, (struct bgp *bgp, bool withdraw), (bgp, withdraw));
+DEFINE_HOOK(bgp_hook_vrf_update, (struct vrf *vrf, bool enabled),
+	    (vrf, enabled));
 
 /* Peers with connection error/failure, per bgp instance */
 DECLARE_DLIST(bgp_peer_conn_errlist, struct peer_connection, conn_err_link);
@@ -3829,6 +3831,37 @@ int bgp_handle_socket(struct bgp *bgp, struct vrf *vrf, vrf_id_t old_vrf_id,
 		return 0;
 	} else
 		return bgp_check_main_socket(create, bgp);
+}
+
+void bgp_vrf_instance_enable(struct bgp *bgp, struct vrf *vrf, bool force)
+{
+	vrf_id_t old_vrf_id;
+
+	if (!force && bgp->vrf_id == vrf->vrf_id)
+		return;
+
+	old_vrf_id = bgp->vrf_id;
+
+	if (bgp->vrf_id != vrf->vrf_id) {
+		/* We have instance configured, link to VRF and make it "up". */
+		bgp_vrf_link(bgp, vrf);
+		bgp_handle_socket(bgp, vrf, old_vrf_id, true);
+	}
+
+	bgp_instance_up(bgp);
+	hook_call(bgp_hook_vrf_update, vrf, true);
+	vpn_leak_zebra_vrf_label_update(bgp, AFI_IP);
+	vpn_leak_zebra_vrf_label_update(bgp, AFI_IP6);
+	vpn_leak_zebra_vrf_sid_update(bgp, AFI_IP);
+	vpn_leak_zebra_vrf_sid_update(bgp, AFI_IP6);
+	vpn_leak_postchange(BGP_VPN_POLICY_DIR_TOVPN, AFI_IP, bgp_get_default(),
+			    bgp);
+	vpn_leak_postchange(BGP_VPN_POLICY_DIR_FROMVPN, AFI_IP,
+			    bgp_get_default(), bgp);
+	vpn_leak_postchange(BGP_VPN_POLICY_DIR_TOVPN, AFI_IP6,
+			    bgp_get_default(), bgp);
+	vpn_leak_postchange(BGP_VPN_POLICY_DIR_FROMVPN, AFI_IP6,
+			    bgp_get_default(), bgp);
 }
 
 int bgp_lookup_by_as_name_type(struct bgp **bgp_val, as_t *as, const char *as_pretty,

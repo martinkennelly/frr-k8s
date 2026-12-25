@@ -59,9 +59,6 @@ DEFINE_HOOK(bgp_hook_config_write_vrf, (struct vty *vty, struct vrf *vrf),
 #include "bgpd/rfapi/rfapi_backend.h"
 #endif
 
-DEFINE_HOOK(bgp_hook_vrf_update, (struct vrf *vrf, bool enabled),
-	    (vrf, enabled));
-
 /* bgpd options, we use GNU getopt library. */
 static const struct option longopts[] = { { "bgp_port", required_argument, NULL, 'p' },
 					  { "listenon", required_argument, NULL, 'l' },
@@ -289,37 +286,6 @@ static int bgp_vrf_delete(struct vrf *vrf)
 		zlog_debug("VRF Deletion: %s(%u)", vrf->name, vrf->vrf_id);
 
 	return 0;
-}
-
-void bgp_vrf_instance_enable(struct bgp *bgp, struct vrf *vrf, bool force)
-{
-	vrf_id_t old_vrf_id;
-
-	if (!force && bgp->vrf_id == vrf->vrf_id)
-		return;
-
-	old_vrf_id = bgp->vrf_id;
-
-	if (bgp->vrf_id != vrf->vrf_id) {
-		/* We have instance configured, link to VRF and make it "up". */
-		bgp_vrf_link(bgp, vrf);
-		bgp_handle_socket(bgp, vrf, old_vrf_id, true);
-	}
-
-	bgp_instance_up(bgp);
-	hook_call(bgp_hook_vrf_update, vrf, true);
-	vpn_leak_zebra_vrf_label_update(bgp, AFI_IP);
-	vpn_leak_zebra_vrf_label_update(bgp, AFI_IP6);
-	vpn_leak_zebra_vrf_sid_update(bgp, AFI_IP);
-	vpn_leak_zebra_vrf_sid_update(bgp, AFI_IP6);
-	vpn_leak_postchange(BGP_VPN_POLICY_DIR_TOVPN, AFI_IP, bgp_get_default(),
-			    bgp);
-	vpn_leak_postchange(BGP_VPN_POLICY_DIR_FROMVPN, AFI_IP,
-			    bgp_get_default(), bgp);
-	vpn_leak_postchange(BGP_VPN_POLICY_DIR_TOVPN, AFI_IP6,
-			    bgp_get_default(), bgp);
-	vpn_leak_postchange(BGP_VPN_POLICY_DIR_FROMVPN, AFI_IP6,
-			    bgp_get_default(), bgp);
 }
 
 static int bgp_vrf_enable(struct vrf *vrf)
