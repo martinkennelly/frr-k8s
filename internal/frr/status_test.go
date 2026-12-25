@@ -137,3 +137,77 @@ func TestPollStatusChangedSuccessPublishes(t *testing.T) {
 		t.Fatalf("success status was not published: %+v", f.Status)
 	}
 }
+
+// TestPollStatusSameTimestampDifferentRevisionIgnored verifies that the
+// timestamp, not the revision, is the completion identity. A revision-only
+// change must not publish a new status or trigger a retry.
+func TestPollStatusSameTimestampDifferentRevisionIgnored(t *testing.T) {
+	statusFile, runningConfigFile, lastErrorFile := redirectStatusFiles(t)
+	writeStatusTestFile(t, statusFile, "100 success rev-2")
+	writeStatusTestFile(t, runningConfigFile, "new-running-config")
+	writeStatusTestFile(t, lastErrorFile, "")
+
+	reload := make(chan reloadEvent, 1)
+	callbacks := 0
+	f := &FRR{
+		reloadConfig: reload,
+		Status: Status{
+			updateTime:         "100",
+			Current:            "old-running-config",
+			LastReloadResult:   ReloadSuccess,
+			LastReloadRevision: "rev-1",
+		},
+		onStatusChanged: func() { callbacks++ },
+	}
+	f.pollStatusOnce()
+
+	select {
+	case event := <-reload:
+		t.Fatalf("unexpected reload retry for revision-only change: %+v", event)
+	default:
+	}
+	if callbacks != 0 {
+		t.Fatalf("expected no status callback, got %d", callbacks)
+	}
+	if f.Status.updateTime != "100" || f.Status.LastReloadRevision != "rev-1" ||
+		f.Status.Current != "old-running-config" || f.Status.LastReloadResult != ReloadSuccess {
+		t.Fatalf("revision-only change altered published status: %+v", f.Status)
+	}
+}
+
+// TestPollStatusMalformedStatusLeavesPriorState verifies that a torn or
+// invalid status cannot create an acknowledgement and leaves the prior
+// published state untouched.
+func TestPollStatusMalformedStatusLeavesPriorState(t *testing.T) {
+	statusFile, runningConfigFile, lastErrorFile := redirectStatusFiles(t)
+	writeStatusTestFile(t, statusFile, "100 success rev-1 extra")
+	writeStatusTestFile(t, runningConfigFile, "new-running-config")
+	writeStatusTestFile(t, lastErrorFile, "")
+
+	reload := make(chan reloadEvent, 1)
+	callbacks := 0
+	f := &FRR{
+		reloadConfig: reload,
+		Status: Status{
+			updateTime:         "90",
+			Current:            "old-running-config",
+			LastReloadResult:   ReloadSuccess,
+			LastReloadRevision: "rev-0",
+		},
+		onStatusChanged: func() { callbacks++ },
+	}
+	f.pollStatusOnce()
+
+	select {
+	case event := <-reload:
+		t.Fatalf("unexpected reload retry for malformed status: %+v", event)
+	default:
+	}
+	if callbacks != 0 {
+		t.Fatalf("expected no status callback, got %d", callbacks)
+	}
+	if f.Status.updateTime != "90" || f.Status.LastReloadRevision != "rev-0" ||
+		f.Status.Current != "old-running-config" || f.Status.LastReloadResult != ReloadSuccess {
+		t.Fatalf("malformed status altered published state: %+v", f.Status)
+	}
+}
