@@ -1419,7 +1419,7 @@ func TestImportVRFsWithExtraConfigFallback(t *testing.T) {
 			},
 		},
 		Loglevel:    LevelFrom(logging.LevelInfo),
-		ExtraConfig: "# foo",
+		ExtraConfig: "ipv6 route 2001:db8::/64 blackhole",
 	}
 
 	err := frr.ApplyConfig(&config)
@@ -1428,6 +1428,68 @@ func TestImportVRFsWithExtraConfigFallback(t *testing.T) {
 	}
 
 	testCheckConfigFile(t)
+}
+
+func TestImportVRFsWithIPv4ExtraConfig(t *testing.T) {
+	testSetup(t)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	frr := testNewFRR(t, ctx)
+
+	config := Config{
+		Routers: []*RouterConfig{
+			{
+				MyASN: 65000,
+				Neighbors: []*NeighborConfig{
+					{
+						IPFamily:     ipfamily.IPv4,
+						ASN:          "65001",
+						Addr:         "192.168.1.2",
+						EBGPMultiHop: true,
+					},
+				},
+				IPV4Prefixes: []string{"192.169.1.0/24"},
+				ImportVRFs:   []string{"red"},
+			},
+			{
+				MyASN:        65000,
+				VRF:          "red",
+				IPV4Prefixes: []string{"192.171.1.0/24"},
+			},
+		},
+		Loglevel:    LevelFrom(logging.LevelInfo),
+		ExtraConfig: "ip route 192.0.2.0/24 blackhole",
+	}
+
+	err := frr.ApplyConfig(&config)
+	if err != nil {
+		t.Fatalf("Failed to apply config: %s", err)
+	}
+
+	configFile, _ := testGenerateFileNames(t)
+	var rendered string
+	err = wait.PollUntilContextTimeout(context.TODO(), 10*time.Millisecond, 2*time.Second, true, func(ctx context.Context) (bool, error) {
+		data, readErr := os.ReadFile(configFile)
+		if readErr != nil {
+			return false, nil
+		}
+		rendered = string(data)
+		return strings.Contains(rendered, "ip route 192.0.2.0/24 blackhole"), nil
+	})
+	if err != nil {
+		t.Fatalf("failed to read rendered config: %v", err)
+	}
+	if !strings.Contains(rendered, "address-family ipv4 unicast\n    import vrf red") {
+		t.Fatalf("IPv4 import missing from rendered config:\n%s", rendered)
+	}
+	if strings.Contains(rendered, "address-family ipv6 unicast\n    import vrf red") {
+		t.Fatalf("IPv6 import rendered for IPv4-only extra config:\n%s", rendered)
+	}
+	if err := testFileIsValid(configFile); err != nil {
+		t.Fatalf("Failed to verify the file %s", err)
+	}
 }
 
 func TestImportVRFsWithEVPNOnlyNeighbor(t *testing.T) {
@@ -1631,6 +1693,79 @@ func TestSingleSessionExplicitRouterID(t *testing.T) {
 	}
 
 	testCheckConfigFile(t)
+}
+
+func TestHasIPv6ExtraConfig(t *testing.T) {
+	tests := []struct {
+		name        string
+		extraConfig string
+		want        bool
+	}{
+		{
+			name:        "empty",
+			extraConfig: "",
+			want:        false,
+		},
+		{
+			name:        "IPv4 only",
+			extraConfig: "router bgp 64512\n address-family ipv4 unicast\n  network 192.0.2.0/24\n",
+			want:        false,
+		},
+		{
+			name:        "IPv6",
+			extraConfig: "ipv6 route 2001:db8::/64 blackhole",
+			want:        true,
+		},
+		{
+			name:        "comment mentioning IPv6 remains conservative",
+			extraConfig: "! ipv6 route 2001:db8::/64 blackhole",
+			want:        true,
+		},
+		{
+			name:        "no IPv6 remains conservative",
+			extraConfig: "no ipv6 route 2001:db8::/64 blackhole",
+			want:        true,
+		},
+		{
+			name:        "EVPN",
+			extraConfig: "router bgp 64512\n address-family l2vpn evpn\n",
+			want:        true,
+		},
+		{
+			name:        "EVPN with extra spaces",
+			extraConfig: "router bgp 64512\n address-family l2vpn  evpn\n",
+			want:        true,
+		},
+		{
+			name:        "EVPN with tabs",
+			extraConfig: "router bgp 64512\n address-family l2vpn\tevpn\n",
+			want:        true,
+		},
+		{
+			name:        "EVPN across newline",
+			extraConfig: "router bgp 64512\n address-family l2vpn\n evpn\n",
+			want:        true,
+		},
+		{
+			name:        "reversed EVPN tokens",
+			extraConfig: "address-family evpn l2vpn",
+			want:        false,
+		},
+		{
+			name:        "EVPN token suffix",
+			extraConfig: "address-family l2vpn evpn-unicast",
+			want:        false,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			config := &Config{ExtraConfig: test.extraConfig}
+			if got := config.HasIPv6ExtraConfig(); got != test.want {
+				t.Fatalf("HasIPv6ExtraConfig() = %v, want %v", got, test.want)
+			}
+		})
+	}
 }
 
 func TestHasIPv4Address(t *testing.T) {

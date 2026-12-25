@@ -68,4 +68,4 @@ router bgp 65000 vrf red
   exit-address-family
 
 
-# foo
+ipv6 route 2001:db8::/64 blackhole

@@ -45,6 +45,23 @@ type Config struct {
 	InputRevision string
 }
 
+// HasIPv6ExtraConfig reports whether ExtraConfig may configure IPv6. Any
+// "ipv6" substring or an EVPN address-family keeps the historical dual-family
+// rendering. FRR splits commands on space, tab, CR, and newline, so EVPN is
+// matched as adjacent fields rather than a single-space substring.
+func (c *Config) HasIPv6ExtraConfig() bool {
+	if strings.Contains(c.ExtraConfig, "ipv6") {
+		return true
+	}
+	fields := strings.Fields(c.ExtraConfig)
+	for i := 0; i+1 < len(fields); i++ {
+		if fields[i] == "l2vpn" && fields[i+1] == "evpn" {
+			return true
+		}
+	}
+	return false
+}
+
 type reloadEvent struct {
 	config *Config
 	useOld bool

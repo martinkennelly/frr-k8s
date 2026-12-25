@@ -51,7 +51,7 @@ router bgp {{$r.MyASN}}{{ if $r.VRF }} vrf {{$r.VRF}}{{end}}
 {{- end}}
   exit-address-family
 {{- end}}
-{{- if or .HasIPv6 $.ExtraConfig}}
+{{- if or .HasIPv6 $.HasIPv6ExtraConfig}}
   address-family ipv6 unicast
 {{- range .ImportVRFs }}
     import vrf {{.}}
