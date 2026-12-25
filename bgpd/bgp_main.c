@@ -331,7 +331,7 @@ static int bgp_vrf_disable(struct vrf *vrf)
 		 * "down". */
 		bgp_instance_down(bgp);
 		bgp_vrf_unlink(bgp, vrf);
-		hook_call(bgp_hook_vrf_update, vrf, false);
+		bgp_vrf_update_hook_call(vrf, false);
 	}
 
 	/* Note: This is a callback, the VRF will be deleted by the caller. */

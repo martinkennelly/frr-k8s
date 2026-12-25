@@ -90,6 +90,11 @@ DEFINE_HOOK(bgp_routerid_update, (struct bgp *bgp, bool withdraw), (bgp, withdra
 DEFINE_HOOK(bgp_hook_vrf_update, (struct vrf *vrf, bool enabled),
 	    (vrf, enabled));
 
+void bgp_vrf_update_hook_call(struct vrf *vrf, bool enabled)
+{
+	hook_call(bgp_hook_vrf_update, vrf, enabled);
+}
+
 /* Peers with connection error/failure, per bgp instance */
 DECLARE_DLIST(bgp_peer_conn_errlist, struct peer_connection, conn_err_link);
 
@@ -3849,7 +3854,7 @@ void bgp_vrf_instance_enable(struct bgp *bgp, struct vrf *vrf, bool force)
 	}
 
 	bgp_instance_up(bgp);
-	hook_call(bgp_hook_vrf_update, vrf, true);
+	bgp_vrf_update_hook_call(vrf, true);
 	vpn_leak_zebra_vrf_label_update(bgp, AFI_IP);
 	vpn_leak_zebra_vrf_label_update(bgp, AFI_IP6);
 	vpn_leak_zebra_vrf_sid_update(bgp, AFI_IP);
