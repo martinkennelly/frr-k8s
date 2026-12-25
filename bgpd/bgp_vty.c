@@ -1521,6 +1521,7 @@ DEFUN_NOSH (router_bgp,
 	struct bgp *bgp = NULL;
 	const char *name = NULL;
 	enum bgp_instance_type inst_type;
+	bool was_auto = false;
 
 	// "router bgp" without an ASN
 	if (argc == 2) {
@@ -1625,6 +1626,7 @@ DEFUN_NOSH (router_bgp,
 		 * - update asnotation if explicitly mentioned
 		 */
 		if (CHECK_FLAG(bgp->vrf_flags, BGP_VRF_AUTO)) {
+			was_auto = true;
 			XFREE(MTYPE_BGP_NAME, bgp->as_pretty);
 			bgp->as_pretty = XSTRDUP(MTYPE_BGP_NAME,
 						 argv[idx_asn]->arg);
@@ -1638,6 +1640,21 @@ DEFUN_NOSH (router_bgp,
 
 	/* unset the auto created flag as the user config is now present */
 	UNSET_FLAG(bgp->vrf_flags, BGP_VRF_AUTO);
+
+	/*
+	 * First explicit configuration adopts an AUTO instance. If its lib VRF
+	 * is already active, complete the bring-up that VRF_ADD skipped while
+	 * the instance was still hidden as AUTO. An inactive lib VRF still has
+	 * VRF_UNKNOWN as its ID, so adopting it would register the instance
+	 * against the default VRF's ID.
+	 */
+	if (was_auto && bgp->inst_type == BGP_INSTANCE_TYPE_VRF) {
+		struct vrf *vrf = vrf_lookup_by_name(bgp->name);
+
+		if (vrf_is_enabled(vrf))
+			bgp_vrf_instance_enable(bgp, vrf, true);
+	}
+
 	VTY_PUSH_CONTEXT(BGP_NODE, bgp);
 
 	return CMD_SUCCESS;
