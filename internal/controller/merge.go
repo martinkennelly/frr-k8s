@@ -3,6 +3,7 @@
 package controller
 
 import (
+	"bytes"
 	"fmt"
 	"slices"
 	"strconv"
@@ -314,20 +315,104 @@ func cleanNeighborDefaults(neigh *frr.NeighborConfig) {
 }
 
 func mergeIncomingFilters(curr, toMerge []frr.IncomingFilter) []frr.IncomingFilter {
-	all := curr
-	all = append(all, toMerge...)
-	if len(all) == 0 {
+	if len(curr) == 0 && len(toMerge) == 0 {
 		return []frr.IncomingFilter{}
 	}
 
+	currCanonical := incomingFiltersCanonical(curr)
+	if len(toMerge) == 0 && currCanonical {
+		// A previous merge already produced the canonical key order. Avoid
+		// re-sorting and re-deduplicating the accumulated prefixes.
+		if curr == nil {
+			return []frr.IncomingFilter{}
+		}
+		return curr
+	}
+	toMergeCanonical := incomingFiltersCanonical(toMerge)
+	if len(curr) == 0 && toMergeCanonical {
+		if toMerge == nil {
+			return []frr.IncomingFilter{}
+		}
+		return toMerge
+	}
+	if currCanonical && toMergeCanonical {
+		return mergeCanonicalIncomingFilters(curr, toMerge)
+	}
+
+	if !currCanonical {
+		curr = canonicalizeIncomingFilters(curr)
+	}
+	if !toMergeCanonical {
+		toMerge = canonicalizeIncomingFilters(toMerge)
+	}
+	return mergeCanonicalIncomingFilters(curr, toMerge)
+}
+
+// incomingFilterKey appends the exact key historically used by
+// mergeIncomingFilters: prefix followed by decimal LE and GE with no
+// separators. The concatenation is intentional; changing it would change
+// duplicate and ordering semantics for keys that straddle field boundaries.
+func incomingFilterKey(dst []byte, f frr.IncomingFilter) []byte {
+	dst = append(dst, f.Prefix...)
+	dst = strconv.AppendUint(dst, uint64(f.LE), 10)
+	dst = strconv.AppendUint(dst, uint64(f.GE), 10)
+	return dst
+}
+
+// incomingFiltersCanonical reports whether filters are strictly ordered by
+// the merge key, which also means they contain no duplicate keys.
+func incomingFiltersCanonical(filters []frr.IncomingFilter) bool {
+	if len(filters) < 2 {
+		return true
+	}
+	var bufs [2][128]byte
+	prev := incomingFilterKey(bufs[0][:0], filters[0])
+	for i := 1; i < len(filters); i++ {
+		curr := incomingFilterKey(bufs[i%2][:0], filters[i])
+		if bytes.Compare(prev, curr) >= 0 {
+			return false
+		}
+		prev = curr
+	}
+	return true
+}
+
+func canonicalizeIncomingFilters(filters []frr.IncomingFilter) []frr.IncomingFilter {
 	mergedIn := map[string]*frr.IncomingFilter{}
-	for _, a := range all {
+	for _, a := range filters {
 		f := a
 		key := fmt.Sprintf("%s%d%d", f.Prefix, f.LE, f.GE)
 		mergedIn[key] = &f
 	}
-
 	return sortMapPtr(mergedIn)
+}
+
+// mergeCanonicalIncomingFilters merges two strictly key-ordered, duplicate-free
+// slices. On equal keys the toMerge value wins, matching the historical
+// append-then-map behavior.
+func mergeCanonicalIncomingFilters(curr, toMerge []frr.IncomingFilter) []frr.IncomingFilter {
+	res := make([]frr.IncomingFilter, 0, len(curr)+len(toMerge))
+	i, j := 0, 0
+	var currBuf, mergeBuf [128]byte
+	for i < len(curr) && j < len(toMerge) {
+		currKey := incomingFilterKey(currBuf[:0], curr[i])
+		mergeKey := incomingFilterKey(mergeBuf[:0], toMerge[j])
+		switch c := bytes.Compare(currKey, mergeKey); {
+		case c < 0:
+			res = append(res, curr[i])
+			i++
+		case c > 0:
+			res = append(res, toMerge[j])
+			j++
+		default:
+			res = append(res, toMerge[j])
+			i++
+			j++
+		}
+	}
+	res = append(res, curr[i:]...)
+	res = append(res, toMerge[j:]...)
+	return res
 }
 
 // Verifies that two routers are compatible for merging.

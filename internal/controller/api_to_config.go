@@ -35,6 +35,70 @@ type namedRawConfig struct {
 	configName string
 }
 
+// routerMergeState accumulates the cross-configuration merge for one VRF.
+// The neighbor map is built lazily on the first merge so a VRF with a single
+// configuration keeps the exact neighbor slice produced by conversion,
+// including its order and any duplicate IDs. Once a merge happens, the
+// historical mergeNeighborsLists contract requires a map-merged, ID-sorted
+// neighbor list, which is produced once at finalization.
+type routerMergeState struct {
+	router    *frr.RouterConfig
+	neighbors map[string]*frr.NeighborConfig
+}
+
+func newRouterMergeState(router *frr.RouterConfig) *routerMergeState {
+	return &routerMergeState{router: router}
+}
+
+// merge applies one later router configuration in the same order as
+// mergeRouterSettings: compatibility, router ID, neighbors, then EVPN.
+func (s *routerMergeState) merge(toMerge *frr.RouterConfig) error {
+	if err := routersAreCompatible(s.router, toMerge); err != nil {
+		return err
+	}
+	if s.router.RouterID == "" {
+		s.router.RouterID = toMerge.RouterID
+	}
+
+	if s.neighbors == nil {
+		s.neighbors = make(map[string]*frr.NeighborConfig, len(s.router.Neighbors)+len(toMerge.Neighbors))
+		for _, n := range s.router.Neighbors {
+			if err := mergeNeighborIntoMap(s.neighbors, n); err != nil {
+				return err
+			}
+		}
+	}
+	for _, n := range toMerge.Neighbors {
+		if err := mergeNeighborIntoMap(s.neighbors, n); err != nil {
+			return err
+		}
+	}
+
+	mergedEVPN, err := mergeEVPNConfigs(s.router.EVPN, toMerge.EVPN)
+	if err != nil {
+		return fmt.Errorf("could not merge EVPN configuration for vrf %q, err: %w", s.router.VRF, err)
+	}
+	s.router.EVPN = mergedEVPN
+	return nil
+}
+
+func mergeNeighborIntoMap(neighbors map[string]*frr.NeighborConfig, n *frr.NeighborConfig) error {
+	id := n.ID()
+	if existing, found := neighbors[id]; found {
+		return mergeIntoNeighbor(existing, n)
+	}
+	neighbors[id] = n
+	return nil
+}
+
+// finalizeNeighbors materializes the sorted neighbor list after the first
+// merge. Before any merge the converted slice is left untouched.
+func (s *routerMergeState) finalizeNeighbors() {
+	if s.neighbors != nil {
+		s.router.Neighbors = sortMap(s.neighbors)
+	}
+}
+
 func apiToFRR(resources ClusterResources, alwaysBlock []net.IPNet) (*frr.Config, error) {
 	return apiToFRRWithCache(resources, alwaysBlock, nil)
 }
@@ -63,7 +127,7 @@ func apiToFRRWithAdmissionCandidates(resources ClusterResources, alwaysBlock []n
 	}
 
 	rawConfigs := make([]namedRawConfig, 0)
-	routersForVRF := map[string]*frr.RouterConfig{}
+	routerStates := map[string]*routerMergeState{}
 	bfdProfilesAllConfigs := map[string]*frr.BFDProfile{}
 	alwaysBlockFRR := alwaysBlockToFRR(alwaysBlock)
 	candidatePos := 0
@@ -95,22 +159,26 @@ func apiToFRRWithAdmissionCandidates(resources ClusterResources, alwaysBlock []n
 		}
 
 		for _, routerCfg := range converted.routers {
-			curr, ok := routersForVRF[routerCfg.VRF]
+			state, ok := routerStates[routerCfg.VRF]
 			if !ok {
-				routersForVRF[routerCfg.VRF] = routerCfg
+				routerStates[routerCfg.VRF] = newRouterMergeState(routerCfg)
 				continue
 			}
 
-			curr, err := mergeRouterSettings(curr, routerCfg)
-			if err != nil {
+			if err := state.merge(routerCfg); err != nil {
 				return nil, err
 			}
 
-			curr.IPV4Prefixes = append(curr.IPV4Prefixes, routerCfg.IPV4Prefixes...)
-			curr.IPV6Prefixes = append(curr.IPV6Prefixes, routerCfg.IPV6Prefixes...)
-			curr.ImportVRFs = append(curr.ImportVRFs, routerCfg.ImportVRFs...)
-			routersForVRF[routerCfg.VRF] = curr
+			state.router.IPV4Prefixes = append(state.router.IPV4Prefixes, routerCfg.IPV4Prefixes...)
+			state.router.IPV6Prefixes = append(state.router.IPV6Prefixes, routerCfg.IPV6Prefixes...)
+			state.router.ImportVRFs = append(state.router.ImportVRFs, routerCfg.ImportVRFs...)
 		}
+	}
+
+	routersForVRF := make(map[string]*frr.RouterConfig, len(routerStates))
+	for vrf, state := range routerStates {
+		state.finalizeNeighbors()
+		routersForVRF[vrf] = state.router
 	}
 
 	// Only the final router needs a sorted union of routes from all inputs.
