@@ -17,6 +17,8 @@
 extern "C" {
 #endif
 
+struct interface;
+
 /* The default VRF ID */
 #define VRF_UNKNOWN UINT32_MAX
 
@@ -70,6 +72,10 @@ struct vrf {
 	/* Interfaces belonging to this VRF */
 	struct if_name_head ifaces_by_name;
 	struct if_index_head ifaces_by_index;
+
+	/* Cached first loopback result for if_get_vrf_loopback() */
+	struct interface *loopback_cache;
+	bool loopback_cache_valid;
 
 	/* User data */
 	void *info;

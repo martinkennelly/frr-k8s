@@ -251,6 +251,12 @@ tests_lib_test_nexthop_SOURCES = tests/lib/test_nexthop.c
 EXTRA_DIST += tests/lib/test_nexthop.py
 
 
+check_PROGRAMS += tests/lib/test_if_loopback
+tests_lib_test_if_loopback_CFLAGS = $(TESTS_CFLAGS)
+tests_lib_test_if_loopback_CPPFLAGS = $(TESTS_CPPFLAGS)
+tests_lib_test_if_loopback_LDADD = $(ALL_TESTS_LDADD)
+tests_lib_test_if_loopback_SOURCES = tests/lib/test_if_loopback.c
+
 check_PROGRAMS += tests/lib/test_ntop
 tests_lib_test_ntop_CFLAGS = $(TESTS_CFLAGS)
 tests_lib_test_ntop_CPPFLAGS = $(CPPFLAGS_BASE) # no assert override

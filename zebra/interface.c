@@ -423,11 +423,13 @@ void if_flags_update(struct interface *ifp, uint64_t newflags)
 	if (if_is_no_ptm_operative(ifp)) {
 		/* operative -> inoperative? */
 		ifp->flags = newflags;
+		if_vrf_loopback_cache_flush(ifp->vrf);
 		if (!if_is_operative(ifp))
 			if_down(ifp);
 	} else {
 		/* inoperative -> operative? */
 		ifp->flags = newflags;
+		if_vrf_loopback_cache_flush(ifp->vrf);
 		if (if_is_operative(ifp))
 			if_up(ifp, true);
 	}
@@ -753,6 +755,8 @@ void if_delete_update(struct interface **pifp)
 	if_set_index(ifp, IFINDEX_INTERNAL);
 
 	UNSET_FLAG(ifp->status, ZEBRA_INTERFACE_VRF_LOOPBACK);
+
+	if_vrf_loopback_cache_flush(ifp->vrf);
 
 	/* Reset some zebra interface params to default values. */
 	zif = ifp->info;
@@ -1986,6 +1990,7 @@ static void zebra_if_dplane_ifp_handling(struct zebra_dplane_ctx *ctx)
 			/* Update interface information. */
 			set_ifindex(ifp, ifindex, zns);
 			ifp->flags = flags;
+			if_vrf_loopback_cache_flush(ifp->vrf);
 			if_update_state_mtu(ifp, mtu);
 			if_update_state_mtu6(ifp, mtu);
 			if_update_state_metric(ifp, 0);
@@ -1998,6 +2003,8 @@ static void zebra_if_dplane_ifp_handling(struct zebra_dplane_ctx *ctx)
 			if (IS_ZEBRA_IF_VRF(ifp))
 				SET_FLAG(ifp->status,
 					 ZEBRA_INTERFACE_VRF_LOOPBACK);
+
+			if_vrf_loopback_cache_flush(ifp->vrf);
 
 			/* Update link. */
 			zebra_if_update_link(ifp, link_ifindex, link_nsid);
@@ -2090,6 +2097,7 @@ static void zebra_if_dplane_ifp_handling(struct zebra_dplane_ctx *ctx)
 			if (if_is_no_ptm_operative(ifp)) {
 
 				ifp->flags = flags;
+				if_vrf_loopback_cache_flush(ifp->vrf);
 				bool is_up = if_is_operative(ifp);
 
 				if (!if_is_no_ptm_operative(ifp) ||
@@ -2142,6 +2150,7 @@ static void zebra_if_dplane_ifp_handling(struct zebra_dplane_ctx *ctx)
 				}
 			} else {
 				ifp->flags = flags;
+				if_vrf_loopback_cache_flush(ifp->vrf);
 				if (if_is_operative(ifp) &&
 				    !CHECK_FLAG(zif->flags,
 						ZIF_FLAG_PROTODOWN)) {

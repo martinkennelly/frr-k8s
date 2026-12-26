@@ -340,6 +340,11 @@ void if_update_to_new_vrf(struct interface *ifp, vrf_id_t vrf_id)
 	if (ifp->ifindex != IFINDEX_INTERNAL)
 		IFINDEX_RB_REMOVE(old_vrf, ifp);
 
+	/* Flush after the removal: a lookup from a state/notification hook
+	 * must not be able to re-cache the interface in its old VRF.
+	 */
+	if_vrf_loopback_cache_flush(old_vrf);
+
 	vrf = vrf_get(vrf_id, NULL);
 	ifp->vrf = vrf;
 
@@ -351,6 +356,8 @@ void if_update_to_new_vrf(struct interface *ifp, vrf_id_t vrf_id)
 
 	if (ifp->ifindex != IFINDEX_INTERNAL)
 		IFINDEX_RB_INSERT(vrf, ifp);
+
+	if_vrf_loopback_cache_flush(vrf);
 }
 
 
@@ -358,6 +365,11 @@ void if_update_to_new_vrf(struct interface *ifp, vrf_id_t vrf_id)
 void if_delete_retain(struct interface *ifp)
 {
 	struct connected *ifc;
+
+	/* The cached loopback may be this interface.  Drop it before hooks
+	 * can look it up again and before the caller frees the interface.
+	 */
+	if_vrf_loopback_cache_flush(ifp->vrf);
 
 	hook_call(if_del, ifp);
 	QOBJ_UNREG(ifp);
@@ -664,14 +676,35 @@ size_t if_lookup_by_hwaddr(const uint8_t *hw_addr, size_t addrsz,
  */
 struct interface *if_get_vrf_loopback(vrf_id_t vrf_id)
 {
-	struct interface *ifp = NULL;
 	struct vrf *vrf = vrf_lookup_by_id(vrf_id);
+	struct interface *ifp;
+
+	if (!vrf)
+		return NULL;
+
+	if (vrf->loopback_cache_valid)
+		return vrf->loopback_cache;
 
 	FOR_ALL_INTERFACES (vrf, ifp)
-		if (if_is_loopback(ifp))
+		if (if_is_loopback(ifp)) {
+			vrf->loopback_cache = ifp;
+			vrf->loopback_cache_valid = true;
 			return ifp;
+		}
+
+	vrf->loopback_cache = NULL;
+	vrf->loopback_cache_valid = true;
 
 	return NULL;
+}
+
+void if_vrf_loopback_cache_flush(struct vrf *vrf)
+{
+	if (!vrf)
+		return;
+
+	vrf->loopback_cache = NULL;
+	vrf->loopback_cache_valid = false;
 }
 
 /* Get interface by name if given name interface doesn't exist create
@@ -771,6 +804,8 @@ static void if_set_name(struct interface *ifp, const char *name)
 		IFNAME_RB_INSERT(ifp->vrf, ifp);
 		if_update_state_add(ifp);
 	}
+
+	if_vrf_loopback_cache_flush(ifp->vrf);
 }
 
 /* Does interface up ? */
