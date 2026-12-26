@@ -70,6 +70,8 @@ type FRRConfigurationReconciler struct {
 	conversionRevision string
 	conversionResMutex sync.Mutex
 	selectorCache      selectorValidationCache
+	conversionCacheMu  sync.Mutex
+	conversionCache    *conversionCache
 	AlwaysBlockCIDRS   []net.IPNet
 	DefaultLogLevel    logging.Level
 
@@ -88,6 +90,18 @@ func (r *FRRConfigurationReconciler) ConversionStatus() (string, string) {
 	r.conversionResMutex.Lock()
 	defer r.conversionResMutex.Unlock()
 	return r.conversionResult, r.conversionRevision
+}
+
+// conversionCacheForReconcile returns the per-reconciler conversion cache,
+// creating it on first use. The cache is scoped to this reconciler because
+// AlwaysBlockCIDRS is part of the conversion input but not the cache key.
+func (r *FRRConfigurationReconciler) conversionCacheForReconcile() *conversionCache {
+	r.conversionCacheMu.Lock()
+	defer r.conversionCacheMu.Unlock()
+	if r.conversionCache == nil {
+		r.conversionCache = newConversionCache(conversionCacheSize)
+	}
+	return r.conversionCache
 }
 
 // Track the selected object revisions without hashing rendered passwords.
@@ -140,8 +154,9 @@ func (r *FRRConfigurationReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	}()
 
 	configs := frrk8sv1beta1.FRRConfigurationList{}
-	// The cached objects are treated as immutable. configsForNode returns deep
-	// copies of the small matching subset before it reaches conversion code.
+	// Informer objects are treated as immutable. configsForNodeWithCache
+	// returns read-only aliases of the small matching subset; conversion
+	// clones cached routers before the cross-configuration merge.
 	var err error
 	configs.Items, err = r.listConfigs(ctx)
 	if err != nil {
@@ -200,7 +215,7 @@ func (r *FRRConfigurationReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		FRRConfigs:      cfgs,
 		PasswordSecrets: secrets,
 	}
-	config, err := apiToFRR(resources, r.AlwaysBlockCIDRS)
+	config, err := apiToFRRWithCache(resources, r.AlwaysBlockCIDRS, r.conversionCacheForReconcile())
 	if err != nil {
 		updateErrors.Inc()
 		configStale.Set(1)
@@ -253,10 +268,12 @@ func (r *FRRConfigurationReconciler) applyEmptyConfig(logLevel logging.Level) er
 	return nil
 }
 
-// configsForNode filters the given FRRConfigurations such that only the ones matching the given labels are returned.
-// This also validates that the configuration objects have a valid nodeSelector.
+// configsForNode filters the given FRRConfigurations such that only the ones
+// matching the given labels are returned. This also validates that the
+// configuration objects have a valid nodeSelector. The result is deep-copied
+// so callers may mutate it independently of cfgs.
 func configsForNode(cfgs []frrk8sv1beta1.FRRConfiguration, nodeLabels map[string]string) ([]frrk8sv1beta1.FRRConfiguration, error) {
-	return configsForNodeWithCache(cfgs, nodeLabels, nil)
+	return configsForNodeWithCacheAndCopy(cfgs, nodeLabels, nil, true)
 }
 
 // selectorValidationKey identifies one incarnation of a configuration. The
@@ -273,16 +290,45 @@ type selectorValidationEntry struct {
 	err        error
 }
 
-// selectorValidationCache memoizes nodeSelector validation. Validation only
-// depends on spec.nodeSelector, and the API server bumps Generation whenever
-// the spec changes, so (UID, Generation) is a complete cache key. Matching is
-// still evaluated for every configuration on every reconcile.
+// selectorMatchKey identifies one immutable revision of a configuration for
+// selector matching. Match results also depend on the node labels, so the
+// cache is scoped to one node-label identity at a time (see
+// selectorValidationCache.matchNodeLabels).
+type selectorMatchKey struct {
+	uid        types.UID
+	generation int64
+}
+
+type selectorMatchEntry struct {
+	epoch   uint64
+	matched bool
+	err     error
+}
+
+// selectorValidationCache memoizes nodeSelector validation and matching.
+// Validation only depends on spec.nodeSelector, and the API server bumps
+// Generation whenever the spec changes, so (UID, Generation) is a complete
+// validation cache key. Match results additionally depend on the node labels;
+// matchNodeLabels records the label identity the match entries were computed
+// for and any change invalidates them.
+//
+// Only selectors with matchExpressions are memoized. The exact-label fast
+// path in nodeSelectorMatches is a single map lookup, which is cheaper than
+// hashing a UID key, so those selectors are always evaluated directly.
 type selectorValidationCache struct {
 	mu      sync.Mutex
 	epoch   uint64
 	entries map[selectorValidationKey]selectorValidationEntry
-	// validateFn is overridable in tests to count validation calls.
+
+	matchEntries    map[selectorMatchKey]selectorMatchEntry
+	matchNodeLabels string
+
+	// validateFn and matchFn are overridable in tests to count calls.
 	validateFn func(*metav1.LabelSelector) error
+	matchFn    func(*metav1.LabelSelector, map[string]string) (bool, error)
+	// disableMatchCache is a benchmark knob that keeps validation memoized
+	// while forcing every selector to be matched on every pass.
+	disableMatchCache bool
 }
 
 func (c *selectorValidationCache) validate(cfg *frrk8sv1beta1.FRRConfiguration) error {
@@ -302,17 +348,49 @@ func (c *selectorValidationCache) validate(cfg *frrk8sv1beta1.FRRConfiguration) 
 	return err
 }
 
+func (c *selectorValidationCache) match(cfg *frrk8sv1beta1.FRRConfiguration, nodeLabels map[string]string) (bool, error) {
+	if c.disableMatchCache || cfg.UID == "" || cfg.Generation == 0 || len(cfg.Spec.NodeSelector.MatchExpressions) == 0 {
+		return c.matchUncached(cfg, nodeLabels)
+	}
+	key := selectorMatchKey{uid: cfg.UID, generation: cfg.Generation}
+	if entry, ok := c.matchEntries[key]; ok {
+		entry.epoch = c.epoch
+		c.matchEntries[key] = entry
+		return entry.matched, entry.err
+	}
+
+	matched, err := c.matchUncached(cfg, nodeLabels)
+	c.matchEntries[key] = selectorMatchEntry{epoch: c.epoch, matched: matched, err: err}
+	return matched, err
+}
+
+func (c *selectorValidationCache) matchUncached(cfg *frrk8sv1beta1.FRRConfiguration, nodeLabels map[string]string) (bool, error) {
+	match := c.matchFn
+	if match == nil {
+		match = nodeSelectorMatches
+	}
+	return match(&cfg.Spec.NodeSelector, nodeLabels)
+}
+
 func (c *selectorValidationCache) clear() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	clear(c.entries)
+	clear(c.matchEntries)
+	c.matchNodeLabels = ""
 }
 
 // configsForNodeWithCache is configsForNode with validation memoized across
 // reconciles. A nil cache preserves the original validate-every-time behavior.
+// The returned configurations alias cfgs and are read-only; the reconcile
+// path relies on conversion never mutating its API inputs.
 func configsForNodeWithCache(cfgs []frrk8sv1beta1.FRRConfiguration, nodeLabels map[string]string, cache *selectorValidationCache) ([]frrk8sv1beta1.FRRConfiguration, error) {
+	return configsForNodeWithCacheAndCopy(cfgs, nodeLabels, cache, false)
+}
+
+func configsForNodeWithCacheAndCopy(cfgs []frrk8sv1beta1.FRRConfiguration, nodeLabels map[string]string, cache *selectorValidationCache, copyMatches bool) ([]frrk8sv1beta1.FRRConfiguration, error) {
 	if cache == nil {
-		return filterConfigsForNode(cfgs, nodeLabels, nil)
+		return filterConfigsForNode(cfgs, nodeLabels, nil, nil, copyMatches)
 	}
 
 	cache.mu.Lock()
@@ -320,9 +398,21 @@ func configsForNodeWithCache(cfgs []frrk8sv1beta1.FRRConfiguration, nodeLabels m
 	if cache.entries == nil {
 		cache.entries = make(map[selectorValidationKey]selectorValidationEntry, len(cfgs))
 	}
+	if cache.matchEntries == nil {
+		cache.matchEntries = make(map[selectorMatchKey]selectorMatchEntry, len(cfgs))
+	}
+	nodeLabelIdentity := labels.Set(nodeLabels).String()
+	if cache.matchNodeLabels != nodeLabelIdentity {
+		// Match results are only valid for the node labels they were
+		// computed against. The reconciler watches one node, so this
+		// changes rarely; drop the whole match set instead of keying
+		// every entry by the full label string.
+		clear(cache.matchEntries)
+		cache.matchNodeLabels = nodeLabelIdentity
+	}
 	cache.epoch++
 
-	valid, err := filterConfigsForNode(cfgs, nodeLabels, cache.validate)
+	valid, err := filterConfigsForNode(cfgs, nodeLabels, cache.validate, cache.match, copyMatches)
 	if err != nil {
 		// Keep the previous entries: an invalid configuration must not force
 		// revalidation of every unchanged configuration on the next retry.
@@ -337,10 +427,17 @@ func configsForNodeWithCache(cfgs []frrk8sv1beta1.FRRConfiguration, nodeLabels m
 			}
 		}
 	}
+	if len(cache.matchEntries) > len(cfgs) {
+		for key, entry := range cache.matchEntries {
+			if entry.epoch != cache.epoch {
+				delete(cache.matchEntries, key)
+			}
+		}
+	}
 	return valid, nil
 }
 
-func filterConfigsForNode(cfgs []frrk8sv1beta1.FRRConfiguration, nodeLabels map[string]string, validate func(*frrk8sv1beta1.FRRConfiguration) error) ([]frrk8sv1beta1.FRRConfiguration, error) {
+func filterConfigsForNode(cfgs []frrk8sv1beta1.FRRConfiguration, nodeLabels map[string]string, validate func(*frrk8sv1beta1.FRRConfiguration) error, match func(*frrk8sv1beta1.FRRConfiguration, map[string]string) (bool, error), copyMatches bool) ([]frrk8sv1beta1.FRRConfiguration, error) {
 	valid := []frrk8sv1beta1.FRRConfiguration{}
 	for i := range cfgs {
 		cfg := &cfgs[i]
@@ -353,14 +450,23 @@ func filterConfigsForNode(cfgs []frrk8sv1beta1.FRRConfiguration, nodeLabels map[
 		if err != nil {
 			return nil, fmt.Errorf("could not parse nodeSelector for FRRConfiguration %s/%s, err: %w", cfg.Namespace, cfg.Name, err)
 		}
-		matches, err := nodeSelectorMatches(&cfg.Spec.NodeSelector, nodeLabels)
+		var matches bool
+		if match != nil {
+			matches, err = match(cfg, nodeLabels)
+		} else {
+			matches, err = nodeSelectorMatches(&cfg.Spec.NodeSelector, nodeLabels)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("could not parse nodeSelector for FRRConfiguration %s/%s, err: %w", cfg.Namespace, cfg.Name, err)
 		}
 		if !matches {
 			continue
 		}
-		valid = append(valid, *cfg.DeepCopy())
+		if copyMatches {
+			valid = append(valid, *cfg.DeepCopy())
+			continue
+		}
+		valid = append(valid, *cfg)
 	}
 
 	return valid, nil

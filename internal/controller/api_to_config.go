@@ -52,9 +52,12 @@ func apiToFRRWithCache(resources ClusterResources, alwaysBlock []net.IPNet, cach
 // different candidate validated earlier, so (UID, generation) does not
 // identify its content.
 func apiToFRRWithAdmissionCandidates(resources ClusterResources, alwaysBlock []net.IPNet, cache *conversionCache, admissionCandidates []int) (*frr.Config, error) {
-	// The conversion cache is only valid for the validation path, where
-	// alwaysBlock and password secrets are empty.
-	if len(alwaysBlock) != 0 || len(resources.PasswordSecrets) != 0 {
+	// alwaysBlock changes conversion output but is not part of the cache key,
+	// so a cache is only valid for the alwaysBlock-free path. Password
+	// secrets are handled per configuration by conversionCacheEligible:
+	// configurations that reference a secret bypass the cache, and all other
+	// configurations never read the secret map.
+	if len(alwaysBlock) != 0 {
 		cache = nil
 	}
 	res := &frr.Config{

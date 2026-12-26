@@ -37,10 +37,19 @@ const conversionCacheSize = 100000
 type conversionCache struct {
 	sync.Mutex
 	entries *lru.Cache
+	// convertFn is overridable in tests to count conversions.
+	convertFn func(v1beta1.FRRConfiguration, []frr.IncomingFilter, map[string]corev1.Secret) *convertedConfig
 }
 
 func newConversionCache(size int) *conversionCache {
 	return &conversionCache{entries: lru.New(size)}
+}
+
+func (c *conversionCache) convert(cfg v1beta1.FRRConfiguration, alwaysBlock []frr.IncomingFilter, secrets map[string]corev1.Secret) *convertedConfig {
+	if c != nil && c.convertFn != nil {
+		return c.convertFn(cfg, alwaysBlock, secrets)
+	}
+	return convertConfig(cfg, alwaysBlock, secrets)
 }
 
 var validationConversionCache = newConversionCache(conversionCacheSize)
@@ -64,7 +73,7 @@ func conversionCacheEligible(cfg v1beta1.FRRConfiguration) bool {
 
 func cachedConversion(cfg v1beta1.FRRConfiguration, alwaysBlock []frr.IncomingFilter, secrets map[string]corev1.Secret, cache *conversionCache, admissionCandidate bool) *convertedConfig {
 	if admissionCandidate || cache == nil || !conversionCacheEligible(cfg) {
-		return convertConfig(cfg, alwaysBlock, secrets)
+		return cache.convert(cfg, alwaysBlock, secrets)
 	}
 	key := conversionCacheKey{uid: string(cfg.UID), generation: cfg.Generation}
 
@@ -75,7 +84,7 @@ func cachedConversion(cfg v1beta1.FRRConfiguration, alwaysBlock []frr.IncomingFi
 		return cloneConvertedConfig(cached.(*convertedConfig))
 	}
 
-	converted := convertConfig(cfg, alwaysBlock, secrets)
+	converted := cache.convert(cfg, alwaysBlock, secrets)
 	cache.Lock()
 	cache.entries.Add(key, cloneConvertedConfig(converted))
 	cache.Unlock()
