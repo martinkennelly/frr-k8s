@@ -256,6 +256,7 @@ tests_lib_test_if_loopback_CFLAGS = $(TESTS_CFLAGS)
 tests_lib_test_if_loopback_CPPFLAGS = $(TESTS_CPPFLAGS)
 tests_lib_test_if_loopback_LDADD = $(ALL_TESTS_LDADD)
 tests_lib_test_if_loopback_SOURCES = tests/lib/test_if_loopback.c
+EXTRA_DIST += tests/lib/test_if_loopback.py
 
 check_PROGRAMS += tests/lib/test_ntop
 tests_lib_test_ntop_CFLAGS = $(TESTS_CFLAGS)

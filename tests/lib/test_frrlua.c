@@ -71,7 +71,12 @@ static void test_encode_decode(void)
 	struct interface ifp_b = ifp_a;
 
 	lua_pushinterface(L, &ifp_a);
+	/* The decoder does not own or initialize ifp->vrf.  Poison it to
+	 * catch any future attempt to flush a cache through this field.
+	 */
+	ifp_a.vrf = (struct vrf *)0x1;
 	lua_decode_interface(L, -1, &ifp_a);
+	ifp_a.vrf = NULL;
 	assert(strncmp(ifp_a.name, ifp_b.name, sizeof(ifp_b.name)) == 0);
 	assert(ifp_a.ifindex == ifp_b.ifindex);
 	assert(ifp_a.status == ifp_b.status);
