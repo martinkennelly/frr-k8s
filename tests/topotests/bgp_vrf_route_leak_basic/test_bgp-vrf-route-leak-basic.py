@@ -30,6 +30,12 @@ from lib.checkping import check_ping
 pytestmark = [pytest.mark.bgpd]
 
 
+def zita_ifindex_ready(r1):
+    """Return True once FRR has learned the recreated ZITA VRF ifindex."""
+    intf = r1.vtysh_cmd("show interface ZITA json", isjson=True)
+    return isinstance(intf, dict) and intf.get("ZITA", {}).get("index", 0) > 0
+
+
 def build_topo(tgen):
     "Build function"
 
@@ -453,10 +459,18 @@ def test_vrf_route_leak_donna_repeated_zita_recreate():
         assert result, "BGP VRF DONNA check failed after ZITA delete:\n{}".format(diff)
 
         r1.cmd("ip link add ZITA type vrf table 1003")
+        # The VRF's "no shutdown" config survives deletion, so re-issuing
+        # "no shutdown" after recreation is a northbound no-op and leaves
+        # the new kernel link down. Wait for FRR to learn the new ifindex,
+        # then force a shutdown/no-shutdown transition.
+        test_func = partial(zita_ifindex_ready, r1)
+        result, diff = topotest.run_and_expect(test_func, True, count=50, wait=0.2)
+        assert result, "ZITA interface was not learned after recreate"
         r1.vtysh_cmd(
             """
 configure
 interface ZITA
+ shutdown
  no shutdown
 """
         )
