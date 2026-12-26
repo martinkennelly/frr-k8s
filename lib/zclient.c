@@ -3050,6 +3050,8 @@ static void zebra_interface_if_set_value(struct stream *s,
 	if (link_params_status)
 		link_params_set_value(s, ifp);
 
+	if_vrf_loopback_cache_flush(ifp->vrf);
+
 	nexthop_group_interface_state_change(ifp, old_ifindex);
 
 	return;

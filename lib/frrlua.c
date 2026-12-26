@@ -123,6 +123,10 @@ void lua_decode_interface(lua_State *L, int idx, struct interface *ifp)
 	lua_getfield(L, idx, "flags");
 	ifp->flags = lua_tointeger(L, -1);
 	lua_pop(L, 1);
+
+	/* status/flags above can change if_is_loopback() */
+	if_vrf_loopback_cache_flush(ifp->vrf);
+
 	lua_getfield(L, idx, "metric");
 	ifp->metric = lua_tointeger(L, -1);
 	lua_pop(L, 1);

@@ -557,6 +557,7 @@ struct vrf;
 extern struct interface *if_lookup_by_name_vrf(const char *name, struct vrf *vrf);
 extern struct interface *if_lookup_by_name(const char *ifname, vrf_id_t vrf_id);
 extern struct interface *if_get_vrf_loopback(vrf_id_t vrf_id);
+extern void if_vrf_loopback_cache_flush(struct vrf *vrf);
 extern struct interface *if_get_by_name(const char *ifname, vrf_id_t vrf_id,
 					const char *vrf_name);
 
