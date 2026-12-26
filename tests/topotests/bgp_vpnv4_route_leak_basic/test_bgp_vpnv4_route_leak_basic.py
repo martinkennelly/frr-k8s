@@ -506,6 +506,81 @@ interface ZITA
     assert result, "BGP IPv4 VPN table check failed:\n{}".format(diff)
 
 
+def test_vrf_route_leak_donna_repeated_zita_recreate():
+    logger.info("Recreate VRF ZITA repeatedly and ensure leaked routes recover")
+    tgen = get_topogen()
+    # Don't run this test if we have any failure.
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    r1 = tgen.gears["r1"]
+
+    for _ in range(3):
+        r1.cmd("ip link delete ZITA")
+
+        expect = {
+            "172.16.101.0/24": None,
+        }
+        test_func = partial(
+            topotest.router_json_cmp, r1, "show ip route vrf DONNA json", expect
+        )
+        result, diff = topotest.run_and_expect(test_func, None, count=60, wait=0.5)
+        assert result, "BGP VRF DONNA check failed after ZITA delete:\n{}".format(diff)
+
+        json_file = "{}/{}/show_bgp_ipv4_vpn_init.json".format(CWD, r1.name)
+        expect = json.loads(open(json_file).read())
+        test_func = partial(
+            topotest.router_json_cmp, r1, "show bgp ipv4 vpn json", expect
+        )
+        result, diff = topotest.run_and_expect(test_func, None, count=60, wait=0.5)
+        assert result, "BGP IPv4 VPN table check failed after ZITA delete:\n{}".format(
+            diff
+        )
+
+        r1.cmd("ip link add ZITA type vrf table 1003")
+        r1.vtysh_cmd(
+            """
+configure
+interface ZITA
+ no shutdown
+"""
+        )
+
+        expect = {
+            "172.16.101.0/24": [
+                {
+                    "protocol": "bgp",
+                    "selected": True,
+                    "nexthops": [
+                        {
+                            "fib": True,
+                            "interfaceName": "ZITA",
+                            "vrf": "ZITA",
+                            "active": True,
+                        },
+                    ],
+                },
+            ],
+        }
+        test_func = partial(
+            topotest.router_json_cmp, r1, "show ip route vrf DONNA json", expect
+        )
+        result, diff = topotest.run_and_expect(test_func, None, count=60, wait=0.5)
+        assert result, "BGP VRF DONNA check failed after ZITA recreate:\n{}".format(
+            diff
+        )
+
+        json_file = "{}/{}/show_bgp_ipv4_vpn_zita_up.json".format(CWD, r1.name)
+        expect = json.loads(open(json_file).read())
+        test_func = partial(
+            topotest.router_json_cmp, r1, "show bgp ipv4 vpn json", expect
+        )
+        result, diff = topotest.run_and_expect(test_func, None, count=60, wait=0.5)
+        assert result, "BGP IPv4 VPN table check failed after ZITA recreate:\n{}".format(
+            diff
+        )
+
+
 def test_vrf_route_leak_donna_delete_vrf_zita():
     logger.info("Delete VRF ZITA and ensure that the route from VRF ZITA is deleted")
     tgen = get_topogen()
