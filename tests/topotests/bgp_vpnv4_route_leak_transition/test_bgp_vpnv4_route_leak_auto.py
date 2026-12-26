@@ -165,12 +165,17 @@ def test_auto_vrf_hidden_default_transition():
 
     # Explicit EVA config adopts the AUTO instance.  This is per-VRF
     # bring-up, not an all-VRF full re-leak.
+    before_entries = leak_entries(r1)
     before = leak_count(r1)
     r1.vtysh_cmd("configure terminal\nrouter bgp 99 vrf EVA\nend")
     after_adopt = leak_count(r1)
-    assert after_adopt - before <= 2, "AUTO adoption caused a full re-leak: {} -> {}".format(
-        before, after_adopt
-    )
+    new_entries = leak_entries(r1)[len(before_entries):]
+    assert after_adopt - before == 4, (
+        "expected EVA x2 AFIs x2 directions, got {} -> {}"
+    ).format(before, after_adopt)
+    assert all("vrf=VRF EVA" in line for line in new_entries), (
+        "AUTO adoption walked other VRFs: {}"
+    ).format(new_entries)
     summary = r1.vtysh_cmd("show bgp vrf all summary json", isjson=True)
     assert "EVA" in summary, "EVA was not adopted"
 
