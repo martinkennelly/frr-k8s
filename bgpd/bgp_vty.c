@@ -1521,6 +1521,7 @@ DEFUN_NOSH (router_bgp,
 	struct bgp *bgp = NULL;
 	const char *name = NULL;
 	enum bgp_instance_type inst_type;
+	bool default_full_releak = false;
 
 	// "router bgp" without an ASN
 	if (argc == 2) {
@@ -1580,6 +1581,21 @@ DEFUN_NOSH (router_bgp,
 				asnotation = ASNOTATION_PLAIN;
 		}
 
+		/*
+		 * A full VRF-VPN re-leak is only needed when this command creates
+		 * the default instance or brings it out of a hidden/auto-deferred
+		 * state. Re-entering an already active default context must not
+		 * walk every VRF and the VPN RIB again. Snapshot the state before
+		 * lookup because lookup may clear the hidden flag.
+		 */
+		if (inst_type == BGP_INSTANCE_TYPE_DEFAULT) {
+			struct bgp *bgp_default = bgp_get_default();
+
+			if (!bgp_default || IS_BGP_INSTANCE_HIDDEN(bgp_default) ||
+			    CHECK_FLAG(bgp_default->vrf_flags, BGP_VRF_AUTO))
+				default_full_releak = true;
+		}
+
 		ret = bgp_lookup_by_as_name_type(&bgp, &as, argv[idx_asn]->arg, asnotation, name,
 						 inst_type, true);
 		if (bgp && ret == BGP_INSTANCE_EXISTS)
@@ -1606,11 +1622,12 @@ DEFUN_NOSH (router_bgp,
 			return CMD_WARNING_CONFIG_FAILED;
 		}
 		/*
-		 * If we just instantiated the default instance, complete
-		 * any pending VRF-VPN leaking that was configured via
-		 * earlier "router bgp X vrf FOO" blocks.
+		 * Complete VRF-VPN leaking that was configured via earlier
+		 * "router bgp X vrf FOO" blocks while the default instance was
+		 * absent or hidden. Keep this before the unhide/export and AUTO
+		 * adoption below.
 		 */
-		if (inst_type == BGP_INSTANCE_TYPE_DEFAULT)
+		if (default_full_releak)
 			vpn_leak_postchange_all();
 
 		if (inst_type == BGP_INSTANCE_TYPE_VRF || IS_BGP_INSTANCE_HIDDEN(bgp)) {
