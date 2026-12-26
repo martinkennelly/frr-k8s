@@ -66,6 +66,14 @@ def vpn_prefixes(router, afi):
     return prefixes
 
 
+def hidden_default_present(router):
+    """The all-instance route-leak view includes hidden (but not AUTO) BGP."""
+    output = router.vtysh_cmd(
+        "show ip bgp vrf all ipv4 unicast route-leak json", isjson=True
+    )
+    return "default" in output.get("vrfs", {})
+
+
 def test_auto_vrf_hidden_default_transition():
     tgen = get_topogen()
     if tgen.routers_have_failure():
@@ -75,16 +83,13 @@ def test_auto_vrf_hidden_default_transition():
     r1.vtysh_cmd("debug bgp vpn leak-from-vrf")
 
     # EVA is AUTO and the default is hidden, so both are omitted from the
-    # all-instance summary.  The default command still resolves the hidden
-    # default instance, proving it exists rather than being absent.
+    # all-instance summary.  The all-instance route-leak view includes the
+    # hidden default but skips AUTO VRFs, proving both states.
     summary = r1.vtysh_cmd("show bgp vrf all summary json", isjson=True)
     assert "DONNA" in summary
     assert "EVA" not in summary, "EVA is not AUTO/hidden"
     assert "default" not in summary, "default instance was preloaded"
-    hidden = r1.vtysh_cmd("show bgp ipv4 unicast json", isjson=True)
-    assert hidden.get("vrfName") == "default", (
-        "hidden default instance is missing"
-    )
+    assert hidden_default_present(r1), "hidden default instance is missing"
 
     before = leak_count(r1)
 

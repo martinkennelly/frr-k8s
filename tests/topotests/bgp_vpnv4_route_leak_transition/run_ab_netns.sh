@@ -35,4 +35,23 @@ for size in "$@"; do
     done
 done
 
+# The scale test covers real vtysh -f add and -f/-c re-entry.  Run the
+# child-delete test in A/B mode as well so the vtysh -c delete path is
+# exercised on both arms.
+for arm in baseline candidate; do
+    if [ "$arm" = baseline ]; then
+        tree=$BASELINE_TREE
+    else
+        tree=$CANDIDATE_TREE
+    fi
+    (
+        cd "$tree/tests/topotests"
+        A105_AB_MODE=1 \
+            pytest -q -s \
+                bgp_vpnv4_route_leak_transition/test_bgp_vpnv4_route_leak_transition.py \
+                -k delete_child_c_path
+    ) | tee "$OUT/$arm-delete.log"
+done
+
 grep -h "A105_SCALE_JSON" "$OUT"/*.log | sort
+grep -h "A105_DELETE_JSON" "$OUT"/*-delete.log | sort

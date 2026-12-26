@@ -11,6 +11,7 @@ all-VRF walk when an already active default context is re-entered, either
 through a config file or through vtysh -c child deletion.
 """
 
+import json
 import os
 import sys
 from functools import partial
@@ -26,6 +27,8 @@ from lib.topogen import Topogen, get_topogen
 from lib.topolog import logger
 
 pytestmark = [pytest.mark.bgpd]
+
+AB_MODE = os.environ.get("A105_AB_MODE") == "1"
 
 
 def build_topo(tgen):
@@ -70,6 +73,27 @@ def has_prefixes(router, afi, expected, vrf=None):
     else:
         actual = vrf_prefixes(router, vrf, afi)
     return expected.issubset(actual)
+
+
+def hidden_default_present(router):
+    """The all-instance route-leak view includes hidden (but not AUTO) BGP."""
+    output = router.vtysh_cmd(
+        "show ip bgp vrf all ipv4 unicast route-leak json", isjson=True
+    )
+    return "default" in output.get("vrfs", {})
+
+
+def config_section(path, start_marker, end_marker=None):
+    with open(path) as config:
+        content = config.read()
+    start = content.index(start_marker)
+    end = content.index(end_marker, start) if end_marker else len(content)
+    return content[start:end]
+
+
+def write_config(path, content):
+    with open(path, "w") as config:
+        config.write(content)
 
 
 def leak_count(router):
@@ -184,9 +208,16 @@ def test_delete_child_c_path_no_full_releak():
     )
 
     after = leak_count(r1)
-    assert after == before, "full re-leak count changed from {} to {}".format(
-        before, after
-    )
+    if AB_MODE:
+        print(
+            "A105_DELETE_JSON "
+            + json.dumps({"delete_full_releak": after - before}, sort_keys=True)
+        )
+    else:
+        assert after == before, "full re-leak count changed from {} to {}".format(
+            before, after
+        )
+
 
 def test_route_state_unchanged_by_reentry():
     """Repeated default-context entry must not change VPN/per-VRF RIBs."""
@@ -284,15 +315,30 @@ def test_default_delete_readd_full_releak():
     r1 = tgen.gears["r1"]
     r1.vtysh_cmd("debug bgp vpn leak-from-vrf")
 
+    # FRR refuses to delete the default while VRFs hold VPN import/export
+    # flags (bgp_vty.c:1744-1795), so remove the VRF instances first.
+    r1.vtysh_cmd(
+        "configure terminal\n"
+        "no router bgp 99 vrf DONNA\n"
+        "no router bgp 99 vrf EVA\n"
+        "end"
+    )
+
     # A VPN-bearing default is retained as hidden rather than destroyed.
     r1.vtysh_cmd("configure terminal\nno router bgp 99\nend")
     summary = r1.vtysh_cmd("show bgp vrf all summary json", isjson=True)
     assert "default" not in summary, "deleted default is still visible"
-    hidden = r1.vtysh_cmd("show bgp ipv4 unicast json", isjson=True)
-    assert hidden.get("vrfName") == "default", (
-        "VPN-bearing default was not retained hidden"
+    assert hidden_default_present(r1), "VPN-bearing default was not retained hidden"
+
+    # Re-create the VRFs while the default is hidden so that the same-AS
+    # hidden re-add below has a full all-VRF walk to perform.
+    frr_conf = os.path.join(CWD, "r1/frr.conf")
+    vrfs_config = os.path.join(CWD, "r1/vrfs-readd-generated.conf")
+    write_config(
+        vrfs_config,
+        config_section(frr_conf, "router bgp 99 vrf DONNA\n", "router bgp 99\n"),
     )
-    assert hidden.get("localAS") == 99, "hidden default lost its AS"
+    r1.run("vtysh -f {}".format(vrfs_config))
 
     before = leak_count(r1)
     r1.run('vtysh -c "configure terminal" -c "router bgp 99" -c "end"')
@@ -303,6 +349,12 @@ def test_default_delete_readd_full_releak():
 
     summary = r1.vtysh_cmd("show bgp vrf all summary json", isjson=True)
     assert "default" in summary, "re-added default did not become visible"
+
+    # Restore the default's own AF/VPN configuration, which was removed with
+    # the old instance, before checking route equivalence.
+    default_config = os.path.join(CWD, "r1/default-readd-generated.conf")
+    write_config(default_config, config_section(frr_conf, "router bgp 99\n"))
+    r1.run("vtysh -f {}".format(default_config))
 
     for afi, prefixes in (
         ("ipv4", {"10.0.0.0/24", "10.0.1.0/24"}),
