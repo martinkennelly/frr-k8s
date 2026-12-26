@@ -104,8 +104,37 @@ def test_vrf_before_default_deferred_leak():
         assert result, "DONNA is missing {} leaked route {}".format(afi, prefix)
 
 
-def test_repeated_default_entry_no_full_releak():
-    """Re-entering an active default context must not walk every VRF."""
+def write_reentry_config(path, count):
+    with open(path, "w") as config:
+        for _ in range(count):
+            config.write("router bgp 99\nexit\n")
+
+
+def rib_snapshot(router, commands):
+    return {command: router.vtysh_cmd(command, isjson=True) for command in commands}
+
+
+def test_repeated_default_entry_f_no_full_releak():
+    """vtysh -f re-entry of an active default context must be free."""
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    r1 = tgen.gears["r1"]
+    r1.vtysh_cmd("debug bgp vpn leak-from-vrf")
+    config = os.path.join(CWD, "r1/reenter-generated.conf")
+    write_reentry_config(config, 5)
+
+    before = leak_count(r1)
+    r1.run("vtysh -f {}".format(config))
+    after = leak_count(r1)
+    assert after == before, "full re-leak count changed from {} to {}".format(
+        before, after
+    )
+
+
+def test_repeated_default_entry_c_no_full_releak():
+    """vtysh -c re-entry of an active default context must be free."""
     tgen = get_topogen()
     if tgen.routers_have_failure():
         pytest.skip(tgen.errors)
@@ -114,7 +143,10 @@ def test_repeated_default_entry_no_full_releak():
     r1.vtysh_cmd("debug bgp vpn leak-from-vrf")
     before = leak_count(r1)
 
-    r1.vtysh_cmd("configure terminal\n" + "router bgp 99\nexit\n" * 5 + "end")
+    args = []
+    for _ in range(5):
+        args.extend(["-c", '"configure terminal"', "-c", '"router bgp 99"', "-c", '"exit"'])
+    r1.run("vtysh {}".format(" ".join(args)))
 
     after = leak_count(r1)
     assert after == before, "full re-leak count changed from {} to {}".format(
@@ -164,9 +196,73 @@ def test_route_state_unchanged_by_reentry():
         "show bgp vrf EVA ipv4 unicast json",
         "show bgp vrf EVA ipv6 unicast json",
     ]
-    before = {command: r1.vtysh_cmd(command, isjson=True) for command in commands}
+    before = rib_snapshot(r1, commands)
 
-    r1.vtysh_cmd("configure terminal\n" + "router bgp 99\nexit\n" * 5 + "end")
+    config = os.path.join(CWD, "r1/reenter-generated.conf")
+    write_reentry_config(config, 5)
+    r1.run("vtysh -f {}".format(config))
 
-    after = {command: r1.vtysh_cmd(command, isjson=True) for command in commands}
+    after = rib_snapshot(r1, commands)
     assert after == before
+
+
+def test_soft_clear_no_full_releak():
+    """Soft-clear side effects must not trigger the full re-leak walk."""
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    r1 = tgen.gears["r1"]
+    r1.vtysh_cmd("debug bgp vpn leak-from-vrf")
+    commands = [
+        "show bgp ipv4 vpn json",
+        "show bgp ipv6 vpn json",
+        "show bgp vrf DONNA ipv4 unicast json",
+        "show bgp vrf EVA ipv6 unicast json",
+    ]
+    before_rib = rib_snapshot(r1, commands)
+    before = leak_count(r1)
+
+    r1.vtysh_cmd("clear bgp vrf DONNA ipv4 unicast * soft")
+    r1.vtysh_cmd("clear bgp vrf DONNA ipv6 unicast * soft")
+    r1.vtysh_cmd("clear bgp ipv4 vpn * soft")
+    r1.vtysh_cmd("clear bgp ipv6 vpn * soft")
+
+    after = leak_count(r1)
+    after_rib = rib_snapshot(r1, commands)
+    assert after == before, "soft clear added full re-leaks: {} -> {}".format(
+        before, after
+    )
+    assert after_rib == before_rib
+
+
+def test_no_retain_route_target_reentry():
+    """Re-entry must be free with retain-route-target disabled."""
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    r1 = tgen.gears["r1"]
+    r1.vtysh_cmd(
+        "configure terminal\n"
+        "router bgp 99\n"
+        " address-family ipv4 vpn\n"
+        "  no bgp retain route-target all\n"
+        " exit-address-family\n"
+        "end"
+    )
+    r1.vtysh_cmd("debug bgp vpn leak-from-vrf")
+    commands = ["show bgp ipv4 vpn json", "show bgp vrf DONNA ipv4 unicast json"]
+    before_rib = rib_snapshot(r1, commands)
+    before = leak_count(r1)
+
+    config = os.path.join(CWD, "r1/reenter-generated.conf")
+    write_reentry_config(config, 5)
+    r1.run("vtysh -f {}".format(config))
+
+    after = leak_count(r1)
+    after_rib = rib_snapshot(r1, commands)
+    assert after == before, "no-retain re-entry added full re-leaks: {} -> {}".format(
+        before, after
+    )
+    assert after_rib == before_rib

@@ -64,21 +64,45 @@ def test_auto_vrf_hidden_default_transition():
 
     r1 = tgen.gears["r1"]
     r1.vtysh_cmd("debug bgp vpn leak-from-vrf")
+
+    # "import vrf EVA" auto-creates a hidden default instance.  It must
+    # still be hidden here so the command below exercises the transition.
+    summary = r1.vtysh_cmd("show bgp vrf all summary json", isjson=True)
+    assert "default" not in summary, "default instance was preloaded"
+
     before = leak_count(r1)
 
-    # Unhide/create the default instance.  The deferred full re-leak must
-    # run once for each non-auto VRF and each AFI (DONNA and EVA, IPv4/IPv6).
-    r1.vtysh_cmd("configure terminal\nrouter bgp 99\nend")
+    # Unhide/create the default instance through the -c child path.  The
+    # deferred full re-leak must run once for each non-auto VRF and AFI.
+    r1.run('vtysh -c "configure terminal" -c "router bgp 99" -c "end"')
     after_unhide = leak_count(r1)
     assert after_unhide - before == 4, "expected one full re-leak, got {} -> {}".format(
         before, after_unhide
     )
 
+    summary = r1.vtysh_cmd("show bgp vrf all summary json", isjson=True)
+    assert "default" in summary, "default instance did not become visible"
+
     # Re-entering the now active default context must be free.
-    r1.vtysh_cmd("configure terminal\n" + "router bgp 99\nexit\n" * 5 + "end")
+    config = os.path.join(CWD, "r1/reenter-auto-generated.conf")
+    with open(config, "w") as output:
+        for _ in range(5):
+            output.write("router bgp 99\nexit\n")
+    r1.run("vtysh -f {}".format(config))
     after_reentry = leak_count(r1)
     assert after_reentry == after_unhide, "re-entry added full re-leaks: {} -> {}".format(
         after_unhide, after_reentry
     )
 
-    summary = r1.vtysh_cmd("show bgp vrf all summary json", isjson=True)
+    for afi, prefixes in (
+        ("ipv4", {"10.1.0.0/24", "10.2.0.0/24"}),
+        ("ipv6", {"fd00:1::/64", "fd00:2::/64"}),
+    ):
+        output = r1.vtysh_cmd("show bgp {} vpn json".format(afi), isjson=True)
+        routes = output.get("routes", {}).get("routeDistinguishers", {})
+        vpn_prefixes = set()
+        for rd_routes in routes.values():
+            vpn_prefixes.update(rd_routes.keys())
+        assert prefixes.issubset(vpn_prefixes), "{} VPN routes missing: {}".format(
+            afi, prefixes - vpn_prefixes
+        )
