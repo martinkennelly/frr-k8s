@@ -5144,6 +5144,7 @@ static void rib_process_dplane_results(struct event *thread)
 	struct zebra_dplane_ctx *ctx;
 	struct dplane_ctx_list_head ctxlist;
 	bool shut_p = false;
+	bool reschedule = false;
 
 #ifdef HAVE_SCRIPTING
 	char *script_name =
@@ -5163,6 +5164,17 @@ static void rib_process_dplane_results(struct event *thread)
 	/* Dequeue a list of completed updates with one lock/unlock cycle */
 
 	do {
+		/*
+		 * Do not let a continuous stream of dataplane results keep the
+		 * zebra main thread here indefinitely.  Producers may refill
+		 * rib_dplane_q while we are dispatching, so bound each invocation
+		 * and let the event loop run other work.
+		 */
+		if (!shut_p && event_should_yield(thread)) {
+			reschedule = true;
+			break;
+		}
+
 		dplane_ctx_q_init(&ctxlist);
 
 		/* Take lock controlling queue of results */
@@ -5313,10 +5325,33 @@ static void rib_process_dplane_results(struct event *thread)
 			} /* Dispatch by op code */
 
 			dplane_ctx_fini(&ctx);
+
+			/*
+			 * Yield after a bounded amount of work.  The local list holds
+			 * older results than anything producers have appended to
+			 * rib_dplane_q while we were dispatching.  Splice the newer
+			 * global results behind the local ones, then publish the
+			 * combined list so dispatch order is preserved.
+			 */
+			if (event_should_yield(thread)) {
+				frr_with_mutex (&dplane_mutex) {
+					dplane_ctx_list_append(&ctxlist, &rib_dplane_q);
+					dplane_ctx_list_append(&rib_dplane_q, &ctxlist);
+				}
+				reschedule = true;
+				break;
+			}
+
 			ctx = dplane_ctx_dequeue(&ctxlist);
 		}
 
+		if (reschedule)
+			break;
 	} while (1);
+
+	if (reschedule)
+		event_add_event(zrouter.master, rib_process_dplane_results, NULL, 0,
+				&t_dplane);
 
 #ifdef HAVE_SCRIPTING
 	if (fs)

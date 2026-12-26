@@ -360,6 +360,37 @@ static inline void typesafe_dlist_swap_all(struct dlist_head *a,
 	}
 }
 
+/* Append all items from "from" to "to", preserving order, in O(1). */
+static inline void typesafe_dlist_concat(struct dlist_head *to,
+					 struct dlist_head *from)
+{
+	struct dlist_item *to_last;
+	struct dlist_item *from_first;
+	struct dlist_item *from_last;
+
+	if (from->count == 0)
+		return;
+
+	if (to->count == 0) {
+		typesafe_dlist_swap_all(to, from);
+		return;
+	}
+
+	to_last = to->hitem.prev;
+	from_first = from->hitem.next;
+	from_last = from->hitem.prev;
+
+	to_last->next = from_first;
+	from_first->prev = to_last;
+	from_last->next = &to->hitem;
+	to->hitem.prev = from_last;
+	to->count += from->count;
+
+	from->count = 0;
+	from->hitem.next = &from->hitem;
+	from->hitem.prev = &from->hitem;
+}
+
 extern bool typesafe_dlist_member(const struct dlist_head *head,
 				  const struct dlist_item *item);
 

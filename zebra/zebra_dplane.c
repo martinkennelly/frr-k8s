@@ -967,10 +967,7 @@ void dplane_ctx_enqueue_tail(struct dplane_ctx_list_head *list,
 void dplane_ctx_list_append(struct dplane_ctx_list_head *to_list,
 			    struct dplane_ctx_list_head *from_list)
 {
-	struct zebra_dplane_ctx *ctx;
-
-	while ((ctx = dplane_ctx_list_pop(from_list)) != NULL)
-		dplane_ctx_list_add_tail(to_list, ctx);
+	typesafe_dlist_concat(&to_list->dh, &from_list->dh);
 }
 
 struct zebra_dplane_ctx *dplane_ctx_get_head(struct dplane_ctx_list_head *q)

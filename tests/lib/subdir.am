@@ -182,6 +182,14 @@ tests_lib_test_darr_SOURCES = tests/lib/test_darr.c
 EXTRA_DIST += tests/lib/test_darr.py
 
 
+check_PROGRAMS += tests/lib/test_dlist
+tests_lib_test_dlist_CFLAGS = $(TESTS_CFLAGS)
+tests_lib_test_dlist_CPPFLAGS = $(TESTS_CPPFLAGS)
+tests_lib_test_dlist_LDADD = $(ALL_TESTS_LDADD)
+tests_lib_test_dlist_SOURCES = tests/lib/test_dlist.c
+EXTRA_DIST += tests/lib/test_dlist.py
+
+
 check_PROGRAMS += tests/lib/test_graph
 tests_lib_test_graph_CFLAGS = $(TESTS_CFLAGS)
 tests_lib_test_graph_CPPFLAGS = $(TESTS_CPPFLAGS)
