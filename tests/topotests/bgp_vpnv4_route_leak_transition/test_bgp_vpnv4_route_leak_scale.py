@@ -9,6 +9,7 @@ Set A105_SCALE_VRFS to the VRF count (default 250).  Run once per size:
     A105_SCALE_VRFS=750 pytest test_bgp_vpnv4_route_leak_scale.py
 """
 
+import json
 import os
 import sys
 import time
@@ -24,6 +25,7 @@ from lib.topogen import Topogen, get_topogen
 pytestmark = [pytest.mark.bgpd]
 
 VRF_COUNT = int(os.environ.get("A105_SCALE_VRFS", "250"))
+AB_MODE = os.environ.get("A105_AB_MODE") == "1"
 
 
 def build_topo(tgen):
@@ -63,6 +65,10 @@ def write_scale_config(path, count):
                     index + count,
                 )
             )
+
+
+def write_default_config(path):
+    with open(path, "w") as config:
         config.write(
             "router bgp 99\n"
             " no bgp ebgp-requires-policy\n"
@@ -116,23 +122,36 @@ def test_scale_reentry_f_and_c():
         pytest.skip(tgen.errors)
 
     r1 = tgen.gears["r1"]
+    # Enable debug before the default instance is created so the one-time
+    # creation walk is counted.  VRF-only config was loaded at setup.
     r1.vtysh_cmd("debug bgp vpn leak-from-vrf")
-    initial = leak_count(r1)
-    assert initial > 0, "initial default creation did not perform a full re-leak"
+    before = leak_count(r1)
+
+    default_config = os.path.join(CWD, "r1/default-scale-generated.conf")
+    write_default_config(default_config)
+    start = time.monotonic()
+    r1.run("vtysh -f {}".format(default_config))
+    initial_seconds = time.monotonic() - start
+    after_default = leak_count(r1)
+    initial = after_default - before
+    if not AB_MODE:
+        assert initial == 2 * VRF_COUNT, (
+            "initial full re-leak count {} != 2 x {} VRFs"
+        ).format(initial, VRF_COUNT)
 
     config = os.path.join(CWD, "r1/reenter-scale-generated.conf")
     with open(config, "w") as output:
         for _ in range(5):
             output.write("router bgp 99\nexit\n")
 
-    before = leak_count(r1)
     start = time.monotonic()
     r1.run("vtysh -f {}".format(config))
     f_seconds = time.monotonic() - start
     after_f = leak_count(r1)
-    assert after_f == before, "-f re-entry added full re-leaks: {} -> {}".format(
-        before, after_f
-    )
+    if not AB_MODE:
+        assert after_f == after_default, "-f re-entry added full re-leaks: {} -> {}".format(
+            after_default, after_f
+        )
 
     args = []
     for _ in range(5):
@@ -143,11 +162,24 @@ def test_scale_reentry_f_and_c():
     r1.run("vtysh {}".format(" ".join(args)))
     c_seconds = time.monotonic() - start
     after_c = leak_count(r1)
-    assert after_c == after_f, "-c re-entry added full re-leaks: {} -> {}".format(
-        after_f, after_c
-    )
+    if not AB_MODE:
+        assert after_c == after_f, "-c re-entry added full re-leaks: {} -> {}".format(
+            after_f, after_c
+        )
 
     print(
-        "A105_SCALE_VRFS={} initial_full_releak={} f_seconds={:.3f} "
-        "c_seconds={:.3f}".format(VRF_COUNT, initial, f_seconds, c_seconds)
+        "A105_SCALE_JSON "
+        + json.dumps(
+            {
+                "vrfs": VRF_COUNT,
+                "ab_mode": AB_MODE,
+                "initial_full_releak": initial,
+                "f_reentry_full_releak": after_f - after_default,
+                "c_reentry_full_releak": after_c - after_f,
+                "initial_seconds": round(initial_seconds, 3),
+                "f_seconds": round(f_seconds, 3),
+                "c_seconds": round(c_seconds, 3),
+            },
+            sort_keys=True,
+        )
     )

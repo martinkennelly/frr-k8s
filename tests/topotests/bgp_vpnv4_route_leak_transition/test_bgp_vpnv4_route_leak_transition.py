@@ -63,6 +63,7 @@ def vrf_prefixes(router, vrf, afi):
     )
     return set(output.get("routes", {}).keys())
 
+
 def has_prefixes(router, afi, expected, vrf=None):
     if vrf is None:
         actual = vpn_prefixes(router, afi)
@@ -102,6 +103,15 @@ def test_vrf_before_default_deferred_leak():
         test_func = partial(has_prefixes, r1, afi, {prefix}, vrf="DONNA")
         _, result = topotest.run_and_expect(test_func, True, count=60, wait=1)
         assert result, "DONNA is missing {} leaked route {}".format(afi, prefix)
+
+    # "import vrf default" must install the default VRF's connected routes
+    # in both address families.
+    for afi, prefix in (("ipv4", "10.0.4.0/24"), ("ipv6", "fd00:4::/64")):
+        test_func = partial(has_prefixes, r1, afi, {prefix}, vrf="DONNA")
+        _, result = topotest.run_and_expect(test_func, True, count=60, wait=1)
+        assert result, "DONNA is missing {} default-VRF route {}".format(
+            afi, prefix
+        )
 
 
 def write_reentry_config(path, count):
@@ -177,9 +187,6 @@ def test_delete_child_c_path_no_full_releak():
     assert after == before, "full re-leak count changed from {} to {}".format(
         before, after
     )
-
-
-
 
 def test_route_state_unchanged_by_reentry():
     """Repeated default-context entry must not change VPN/per-VRF RIBs."""
@@ -266,3 +273,103 @@ def test_no_retain_route_target_reentry():
         before, after
     )
     assert after_rib == before_rib
+
+
+def test_default_delete_readd_full_releak():
+    """Deleting and re-adding the default must perform one full re-leak."""
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    r1 = tgen.gears["r1"]
+    r1.vtysh_cmd("debug bgp vpn leak-from-vrf")
+
+    # A VPN-bearing default is retained as hidden rather than destroyed.
+    r1.vtysh_cmd("configure terminal\nno router bgp 99\nend")
+    summary = r1.vtysh_cmd("show bgp vrf all summary json", isjson=True)
+    assert "default" not in summary, "deleted default is still visible"
+    hidden = r1.vtysh_cmd("show bgp ipv4 unicast json", isjson=True)
+    assert hidden.get("vrfName") == "default", (
+        "VPN-bearing default was not retained hidden"
+    )
+    assert hidden.get("localAS") == 99, "hidden default lost its AS"
+
+    before = leak_count(r1)
+    r1.run('vtysh -c "configure terminal" -c "router bgp 99" -c "end"')
+    after = leak_count(r1)
+    assert after - before == 4, "hidden re-add full re-leak count {} -> {}".format(
+        before, after
+    )
+
+    summary = r1.vtysh_cmd("show bgp vrf all summary json", isjson=True)
+    assert "default" in summary, "re-added default did not become visible"
+
+    for afi, prefixes in (
+        ("ipv4", {"10.0.0.0/24", "10.0.1.0/24"}),
+        ("ipv6", {"fd00:1::/64", "fd00:2::/64"}),
+    ):
+        test_func = partial(has_prefixes, r1, afi, prefixes)
+        _, result = topotest.run_and_expect(test_func, True, count=60, wait=1)
+        assert result, "{} VPN routes missing after re-add: {}".format(afi, prefixes)
+
+    config = os.path.join(CWD, "r1/reenter-generated.conf")
+    write_reentry_config(config, 5)
+    before = leak_count(r1)
+    r1.run("vtysh -f {}".format(config))
+    after = leak_count(r1)
+    assert after == before, "post-re-add re-entry added full re-leaks: {} -> {}".format(
+        before, after
+    )
+
+
+def test_vrf_delete_readd_no_full_releak():
+    """VRF delete/re-add must not trigger the all-VRF walk."""
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    r1 = tgen.gears["r1"]
+    r1.vtysh_cmd("debug bgp vpn leak-from-vrf")
+    before = leak_count(r1)
+
+    r1.vtysh_cmd("configure terminal\nno router bgp 99 vrf EVA\nend")
+    after_delete = leak_count(r1)
+    assert after_delete - before < 4, "VRF delete caused a full re-leak: {} -> {}".format(
+        before, after_delete
+    )
+
+    r1.vtysh_cmd(
+        "configure terminal\n"
+        "router bgp 99 vrf EVA\n"
+        " no bgp ebgp-requires-policy\n"
+        " address-family ipv4 unicast\n"
+        "  redistribute connected\n"
+        "  import vrf default\n"
+        "  rd vpn export 10.0.4.1:1\n"
+        "  rt vpn export 10.0.4.1:102\n"
+        "  rt vpn import 10.0.4.1:101\n"
+        "  label vpn export 102\n"
+        "  export vpn\n"
+        "  import vpn\n"
+        " exit-address-family\n"
+        " address-family ipv6 unicast\n"
+        "  redistribute connected\n"
+        "  import vrf default\n"
+        "  rd vpn export 10.0.4.1:1\n"
+        "  rt vpn export 10.0.4.1:102\n"
+        "  rt vpn import 10.0.4.1:101\n"
+        "  label vpn export 202\n"
+        "  export vpn\n"
+        "  import vpn\n"
+        " exit-address-family\n"
+        "end"
+    )
+    after_readd = leak_count(r1)
+    assert after_readd - after_delete < 4, (
+        "VRF re-add caused a full re-leak: {} -> {}"
+    ).format(after_delete, after_readd)
+
+    for afi, prefix in (("ipv4", "10.0.1.0/24"), ("ipv6", "fd00:2::/64")):
+        test_func = partial(has_prefixes, r1, afi, {prefix}, vrf="EVA")
+        _, result = topotest.run_and_expect(test_func, True, count=60, wait=1)
+        assert result, "EVA lost {} route {} after re-add".format(afi, prefix)

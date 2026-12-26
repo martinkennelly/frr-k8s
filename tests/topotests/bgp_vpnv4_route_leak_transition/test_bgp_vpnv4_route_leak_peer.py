@@ -3,6 +3,7 @@
 
 """Peer/label/side-effect coverage for the transition-only re-leak guard."""
 
+import json
 import os
 import sys
 from functools import partial
@@ -74,6 +75,29 @@ def vpn_prefixes(router, afi):
     return prefixes
 
 
+def json_keys(value):
+    """Return every key in a decoded JSON value."""
+    keys = set()
+    if isinstance(value, dict):
+        for key, child in value.items():
+            keys.add(key)
+            keys.update(json_keys(child))
+    elif isinstance(value, list):
+        for child in value:
+            keys.update(json_keys(child))
+    return keys
+
+
+def rib_snapshot(router):
+    commands = [
+        "show bgp ipv4 vpn json",
+        "show bgp ipv6 vpn json",
+        "show bgp vrf DONNA ipv4 unicast json",
+        "show bgp vrf DONNA ipv6 unicast json",
+    ]
+    return {command: router.vtysh_cmd(command, isjson=True) for command in commands}
+
+
 def test_peer_sessions_and_vpn_routes():
     tgen = get_topogen()
     if tgen.routers_have_failure():
@@ -115,9 +139,11 @@ def test_peer_reentry_no_flap_or_full_releak():
         }
         for afi in ("ipv4", "ipv6")
     }
-    before_rib = {
-        afi: vpn_prefixes(r1, afi) for afi in ("ipv4", "ipv6")
-    }
+    before_rib = rib_snapshot(r1)
+
+    # The equivalence check must be non-vacuous for label/SID state.
+    assert "remoteLabel" in json_keys(before_rib["show bgp ipv4 vpn json"])
+    assert "remoteSid" in json_keys(before_rib["show bgp ipv6 vpn json"])
 
     config = os.path.join(CWD, "r1/reenter-peer-generated.conf")
     with open(config, "w") as output:
@@ -146,4 +172,7 @@ def test_peer_reentry_no_flap_or_full_releak():
             after_state, after_uptime = after_peers[peer]
             assert after_state == "Established", "{} peer {} flapped".format(afi, peer)
             assert after_uptime >= uptime, "{} peer {} uptime reset".format(afi, peer)
-        assert vpn_prefixes(r1, afi) == before_rib[afi]
+    after_rib = rib_snapshot(r1)
+    assert json.dumps(after_rib, sort_keys=True) == json.dumps(
+        before_rib, sort_keys=True
+    ), "VPN/per-VRF RIB, label, or SID state changed across re-entry"
