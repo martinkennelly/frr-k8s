@@ -2,6 +2,7 @@
 
 ip link add DONNA type vrf table 1001
 ip link add EVA type vrf table 1002
+ip link add V2V type vrf table 1003
 
 ip link add dummy0 type dummy
 ip link add dummy1 type dummy
@@ -13,3 +14,4 @@ ip link set dummy2 master EVA
 ip link set dummy0 up
 ip link set dummy1 up
 ip link set dummy2 up
+ip link set V2V up
