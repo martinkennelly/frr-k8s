@@ -4,6 +4,8 @@ package collector
 
 import (
 	"bytes"
+	"fmt"
+	"strings"
 	"testing"
 	"text/template"
 
@@ -11,11 +13,25 @@ import (
 	"github.com/prometheus/client_golang/prometheus/testutil"
 )
 
+// familyPrefixes holds distinct per-family counts so the test detects
+// swapped address families or announced/received counters.
+type familyPrefixes struct {
+	AFI                 string
+	Announced, Received int
+}
+
 var (
-	metricsTmpl = `
+	metricsTmpl = scrapeSuccessText("bgp", 1) + `
 	# HELP frrk8s_bgp_announced_prefixes_total Number of prefixes currently being advertised on the BGP session
 	# TYPE frrk8s_bgp_announced_prefixes_total gauge
 	frrk8s_bgp_announced_prefixes_total{peer="{{ .NeighborIP }}", vrf="{{ .NeighborVRF }}"} {{ .AnnouncedPrefixes }}
+	# HELP frrk8s_bgp_family_announced_prefixes Number of prefixes currently being advertised on the BGP session for one address family
+	# TYPE frrk8s_bgp_family_announced_prefixes gauge
+	{{ range .Families }}frrk8s_bgp_family_announced_prefixes{afi="{{ .AFI }}", peer="{{ $.NeighborIP }}", safi="unicast", vrf="{{ $.NeighborVRF }}"} {{ .Announced }}
+	{{ end }}# HELP frrk8s_bgp_family_received_prefixes Number of prefixes currently being received on the BGP session for one address family
+	# TYPE frrk8s_bgp_family_received_prefixes gauge
+	{{ range .Families }}frrk8s_bgp_family_received_prefixes{afi="{{ .AFI }}", peer="{{ $.NeighborIP }}", safi="unicast", vrf="{{ $.NeighborVRF }}"} {{ .Received }}
+	{{ end }}
 	# HELP frrk8s_bgp_keepalives_received Number of BGP keepalive messages received
 	# TYPE frrk8s_bgp_keepalives_received counter
 	frrk8s_bgp_keepalives_received{peer="{{ .NeighborIP }}", vrf="{{ .NeighborVRF }}"} {{ .KeepalivesReceived }}
@@ -59,6 +75,7 @@ var (
 		vtyshOutput          string
 		neighborIP           string
 		neighborVRF          string
+		families             []familyPrefixes
 		announcedPrefixes    int
 		receivedPrefixes     int
 		sessionUp            int
@@ -78,8 +95,9 @@ var (
 			vtyshOutput:          neighborsIPv4Only,
 			neighborIP:           "172.18.0.4",
 			neighborVRF:          "default",
+			families:             []familyPrefixes{{AFI: "ipv4", Announced: 3, Received: 2}},
 			announcedPrefixes:    3,
-			receivedPrefixes:     3,
+			receivedPrefixes:     2,
 			sessionUp:            1,
 			updatesTotal:         3,
 			updatesTotalReceived: 3,
@@ -97,7 +115,8 @@ var (
 			vtyshOutput:          neighborsDual,
 			neighborIP:           "172.18.0.4",
 			neighborVRF:          "default",
-			announcedPrefixes:    6,
+			families:             []familyPrefixes{{AFI: "ipv4", Announced: 3, Received: 2}, {AFI: "ipv6", Announced: 5, Received: 4}},
+			announcedPrefixes:    8,
 			receivedPrefixes:     6,
 			sessionUp:            1,
 			updatesTotal:         3,
@@ -205,7 +224,7 @@ var (
 			  "subGroupId":1,
 			  "packetQueueLength":0,
 			  "commAttriSentToNbr":"extendedAndStandard",
-			  "acceptedPrefixCounter":3,
+			  "acceptedPrefixCounter":2,
 			  "sentPrefixCounter":3
 			}
 		  },
@@ -341,7 +360,7 @@ var (
 			  "subGroupId":1,
 			  "packetQueueLength":0,
 			  "commAttriSentToNbr":"extendedAndStandard",
-			  "acceptedPrefixCounter":3,
+			  "acceptedPrefixCounter":2,
 			  "sentPrefixCounter":3
 			},
 			"ipv6Unicast":{
@@ -352,8 +371,8 @@ var (
 			  "commAttriSentToNbr":"extendedAndStandard",
 			  "outboundPathPolicyConfig":true,
 			  "outgoingUpdatePrefixFilterList":"only-host-prefixes",
-			  "acceptedPrefixCounter":3,
-			  "sentPrefixCounter":3
+			  "acceptedPrefixCounter":4,
+			  "sentPrefixCounter":5
 			}
 		  },
 		  "connectionsEstablished":1,
@@ -377,68 +396,30 @@ var (
 	  }	  
 	`
 	vrfVtysh = `{
-		"default":{
-		 "vrfId": 0,
-		 "vrfName": "default",
-		 "tableVersion": 1,
-		 "routerId": "172.18.0.3",
-		 "defaultLocPrf": 100,
-		 "localAS": 64512,
-		 "routes": { "192.168.10.0/32": [
-		  {
-			"valid":true,
-			"bestpath":true,
-			"pathFrom":"external",
-			"prefix":"192.168.10.0",
-			"prefixLen":32,
-			"network":"192.168.10.0\/32",
-			"metric":0,
-			"weight":32768,
-			"peerId":"(unspec)",
-			"path":"",
-			"origin":"IGP",
-			"nexthops":[
-			  {
-				"ip":"0.0.0.0",
-				"hostname":"kind-control-plane",
-				"afi":"ipv4",
-				"used":true
-			  }
-			]
-		  }
-		] }  }
-		,
-		"red":{
-		 "vrfId": 5,
-		 "vrfName": "red",
-		 "tableVersion": 1,
-		 "routerId": "172.31.0.4",
-		 "defaultLocPrf": 100,
-		 "localAS": 64512,
-		 "routes": { "192.168.10.0/32": [
-		  {
-			"valid":true,
-			"bestpath":true,
-			"pathFrom":"external",
-			"prefix":"192.168.10.0",
-			"prefixLen":32,
-			"network":"192.168.10.0\/32",
-			"metric":0,
-			"weight":32768,
-			"peerId":"(unspec)",
-			"path":"",
-			"origin":"IGP",
-			"nexthops":[
-			  {
-				"ip":"0.0.0.0",
-				"hostname":"kind-control-plane",
-				"afi":"ipv4",
-				"used":true
-			  }
-			]
-		  }
-		] }  }
-		}`
+  "vrfs":{
+    "default":{
+      "type":"DFLT",
+      "vrfId":0,
+      "routerId":"172.18.0.2",
+      "numConfiguredPeers":1,
+      "numEstablishedPeers":1,
+      "l3vni":0,
+      "rmac":"00:00:00:00:00:00",
+      "interface":"unknown"
+    },
+    "red":{
+      "type":"VRF",
+      "vrfId":3,
+      "routerId":"172.31.0.2",
+      "numConfiguredPeers":1,
+      "numEstablishedPeers":1,
+      "l3vni":0,
+      "rmac":"00:00:00:00:00:00",
+      "interface":"unknown"
+    }
+  },
+  "totalVrfs":2
+}`
 )
 
 func TestCollect(t *testing.T) {
@@ -453,6 +434,7 @@ func TestCollect(t *testing.T) {
 			err = tmpl.Execute(&w, map[string]interface{}{
 				"NeighborIP":           tc.neighborIP,
 				"NeighborVRF":          tc.neighborVRF,
+				"Families":             tc.families,
 				"AnnouncedPrefixes":    tc.announcedPrefixes,
 				"ReceivedPrefixes":     tc.receivedPrefixes,
 				"SessionUp":            tc.sessionUp,
@@ -475,8 +457,11 @@ func TestCollect(t *testing.T) {
 			l := log.NewNopLogger()
 			collector := mocknewBGP(l)
 			cmdOutput := map[string]string{
-				"show bgp vrf all json":               vrfVtysh,
-				"show bgp vrf default neighbors json": tc.vtyshOutput,
+				"show bgp vrfs json": vrfVtysh,
+				"show bgp vrf all neighbors json": `{
+					"default": ` + tc.vtyshOutput + `,
+					"red": {"vrfId":3,"vrfName":"red"}
+				}`,
 			}
 			collector.frrCli = func(args string) (string, error) {
 				res, ok := cmdOutput[args]
@@ -491,5 +476,34 @@ func TestCollect(t *testing.T) {
 				t.Errorf("expected no error but got %s", err)
 			}
 		})
+	}
+}
+
+func TestBGPSessionLabelsForSamePeerAcrossVRFs(t *testing.T) {
+	t.Parallel()
+
+	c := mocknewBGP(log.NewNopLogger())
+	c.frrCli = func(command string) (string, error) {
+		switch command {
+		case "show bgp vrfs json":
+			return `{"vrfs":{"default":{},"blue":{},"red":{}}}`, nil
+		case "show bgp vrf all neighbors json":
+			return `{
+				"default":{"vrfId":0,"vrfName":"default","192.0.2.1":{"bgpState":"Established"}},
+				"blue":{"vrfId":5,"vrfName":"blue","192.0.2.1":{"bgpState":"Idle"}},
+				"red":{"vrfId":6,"vrfName":"red"}
+			}`, nil
+		default:
+			return "", fmt.Errorf("unexpected command %q", command)
+		}
+	}
+	expected := `
+# HELP frrk8s_bgp_session_up BGP session state (1 is up, 0 is down)
+# TYPE frrk8s_bgp_session_up gauge
+frrk8s_bgp_session_up{peer="192.0.2.1",vrf="default"} 1
+frrk8s_bgp_session_up{peer="192.0.2.1",vrf="blue"} 0
+` + scrapeSuccessText("bgp", 1)
+	if err := testutil.CollectAndCompare(c, strings.NewReader(expected), "frrk8s_bgp_session_up", "frrk8s_scrape_success"); err != nil {
+		t.Fatal(err)
 	}
 }

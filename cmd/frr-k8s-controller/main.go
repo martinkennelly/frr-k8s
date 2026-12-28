@@ -85,6 +85,7 @@ type params struct {
 	tlsCurvePreferences  string
 	tlsMinVersion        string
 	bgpDebounceTimeoutMs string
+	ovnScopedCache       bool
 }
 
 func main() {
@@ -105,6 +106,9 @@ func main() {
 	flag.StringVar(&params.bgpDebounceTimeoutMs, "bgp-debounce-timeout", os.Getenv("FRR_K8S_BGP_DEBOUNCE_TIMEOUT"),
 		"BGP debounce timeout for FRR configuration reloads, in milliseconds. "+
 			"Can also be set via FRR_K8S_BGP_DEBOUNCE_TIMEOUT. Default is 3000 ms. This feature is experimental.")
+	flag.BoolVar(&params.ovnScopedCache, "enable-ovn-scoped-frr-config-cache", false,
+		"Enable the default-off OVN-scoped two-cache FRRConfiguration delivery prototype. "+
+			"The primary cache selects this node's OVN label and a fallback cache selects unlabeled configurations.")
 
 	opts := zap.Options{
 		Development: true,
@@ -140,6 +144,12 @@ func main() {
 	nodeSelector := cache.ByObject{
 		Field: fields.ParseSelectorOrDie(fmt.Sprintf("metadata.name=%s", params.nodeName)),
 	}
+	frrConfigCacheSelector := namespaceSelector
+	if params.ovnScopedCache {
+		frrConfigCacheSelector.Label = controller.PrimaryNodeLabelSelector(
+			controller.OVNRouteAdvertisementsNodeLabel,
+			controller.RouteAdvertisementsNodeLabel(params.nodeName))
+	}
 
 	options := ctrl.Options{
 		Scheme:                 scheme,
@@ -149,7 +159,7 @@ func main() {
 				&corev1.Secret{}:                     namespaceSelector,
 				&corev1.Pod{}:                        namespaceSelector,
 				&corev1.Node{}:                       nodeSelector,
-				&frrk8sv1beta1.FRRConfiguration{}:    namespaceSelector,
+				&frrk8sv1beta1.FRRConfiguration{}:    frrConfigCacheSelector,
 				&frrk8sv1beta1.FRRK8sConfiguration{}: namespaceSelector,
 				&frrk8sv1beta1.FRRNodeState{}:        nodeSelector,
 			},
@@ -170,6 +180,28 @@ func main() {
 		os.Exit(1)
 	}
 
+	var fallbackCache cache.Cache
+	if params.ovnScopedCache {
+		fallbackCache, err = cache.New(ctrl.GetConfigOrDie(), cache.Options{
+			Scheme: scheme,
+			Mapper: mgr.GetRESTMapper(),
+			ByObject: map[client.Object]cache.ByObject{
+				&frrk8sv1beta1.FRRConfiguration{}: {
+					Field: fields.ParseSelectorOrDie(fmt.Sprintf("metadata.namespace=%s", params.namespace)),
+					Label: controller.FallbackNodeLabelSelector(controller.OVNRouteAdvertisementsNodeLabel),
+				},
+			},
+		})
+		if err != nil {
+			setupLog.Error(err, "unable to create fallback FRRConfiguration cache")
+			os.Exit(1)
+		}
+		if err := mgr.Add(fallbackCache); err != nil {
+			setupLog.Error(err, "unable to add fallback FRRConfiguration cache")
+			os.Exit(1)
+		}
+	}
+
 	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
 		setupLog.Error(err, "unable to set up health check")
 		os.Exit(1)
@@ -183,7 +215,7 @@ func main() {
 
 	//+kubebuilder:scaffold:builder
 
-	startFRRControllers(ctx, mgr, params, defaultLogLevel)
+	startFRRControllers(ctx, mgr, params, defaultLogLevel, fallbackCache)
 
 	setupLog.Info("starting frr-k8s", "version", version.String(), "params", fmt.Sprintf("%+v", params))
 	if err := mgr.Start(ctx); err != nil {
@@ -192,7 +224,7 @@ func main() {
 	}
 }
 
-func startFRRControllers(ctx context.Context, mgr manager.Manager, params params, defaultLogLevel logging.Level) {
+func startFRRControllers(ctx context.Context, mgr manager.Manager, params params, defaultLogLevel logging.Level, fallbackCache cache.Cache) {
 	setupLog.Info("Starting controllers")
 	reloadStatusChan := make(chan event.GenericEvent)
 	reloadStatus := func() {
@@ -226,14 +258,19 @@ func startFRRControllers(ctx context.Context, mgr manager.Manager, params params
 	}
 
 	configReconciler := &controller.FRRConfigurationReconciler{
-		Client:           mgr.GetClient(),
-		Scheme:           mgr.GetScheme(),
-		FRRHandler:       frrInstance,
-		NodeName:         params.nodeName,
-		ReloadStatus:     reloadStatus,
-		AlwaysBlockCIDRS: alwaysBlock,
-		DefaultLogLevel:  defaultLogLevel,
-		Namespace:        params.namespace,
+		Client:                mgr.GetClient(),
+		Scheme:                mgr.GetScheme(),
+		FRRHandler:            frrInstance,
+		NodeName:              params.nodeName,
+		ReloadStatus:          reloadStatus,
+		AlwaysBlockCIDRS:      alwaysBlock,
+		DefaultLogLevel:       defaultLogLevel,
+		Namespace:             params.namespace,
+		OVNScopedCacheEnabled: params.ovnScopedCache,
+		FallbackCache:         fallbackCache,
+		FallbackReader:        fallbackCache,
+		NodeLabelKey:          controller.OVNRouteAdvertisementsNodeLabel,
+		NodeLabelValue:        controller.RouteAdvertisementsNodeLabel(params.nodeName),
 	}
 	if err = configReconciler.SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "FRRConfiguration")

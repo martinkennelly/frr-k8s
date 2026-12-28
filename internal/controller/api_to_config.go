@@ -36,6 +36,27 @@ type namedRawConfig struct {
 }
 
 func apiToFRR(resources ClusterResources, alwaysBlock []net.IPNet) (*frr.Config, error) {
+	return apiToFRRWithCache(resources, alwaysBlock, nil)
+}
+
+// apiToFRRWithCache converts the configurations and merges them per VRF. When
+// cache is non-nil, the per-configuration conversion is memoized by
+// (UID, generation). Cross-configuration checks and merges always run.
+func apiToFRRWithCache(resources ClusterResources, alwaysBlock []net.IPNet, cache *conversionCache) (*frr.Config, error) {
+	return apiToFRRWithAdmissionCandidates(resources, alwaysBlock, cache, nil)
+}
+
+// apiToFRRWithAdmissionCandidates is apiToFRRWithCache with the flattened
+// indexes of unpersisted admission candidates. Candidates bypass the
+// conversion cache: an unpersisted candidate can share UID/generation with a
+// different candidate validated earlier, so (UID, generation) does not
+// identify its content.
+func apiToFRRWithAdmissionCandidates(resources ClusterResources, alwaysBlock []net.IPNet, cache *conversionCache, admissionCandidates []int) (*frr.Config, error) {
+	// The conversion cache is only valid for the validation path, where
+	// alwaysBlock and password secrets are empty.
+	if len(alwaysBlock) != 0 || len(resources.PasswordSecrets) != 0 {
+		cache = nil
+	}
 	res := &frr.Config{
 		Routers:     make([]*frr.RouterConfig, 0),
 		BFDProfiles: make([]frr.BFDProfile, 0),
@@ -44,82 +65,63 @@ func apiToFRR(resources ClusterResources, alwaysBlock []net.IPNet) (*frr.Config,
 	rawConfigs := make([]namedRawConfig, 0)
 	routersForVRF := map[string]*frr.RouterConfig{}
 	bfdProfilesAllConfigs := map[string]*frr.BFDProfile{}
-	for _, cfg := range resources.FRRConfigs {
-		bfdProfiles := map[string]*frr.BFDProfile{}
-		if cfg.Spec.Raw.Config != "" {
-			raw := namedRawConfig{RawConfig: cfg.Spec.Raw, configName: cfg.Name}
-			rawConfigs = append(rawConfigs, raw)
+	alwaysBlockFRR := alwaysBlockToFRR(alwaysBlock)
+	candidatePos := 0
+	for i, cfg := range resources.FRRConfigs {
+		isAdmissionCandidate := candidatePos < len(admissionCandidates) && i == admissionCandidates[candidatePos]
+		if isAdmissionCandidate {
+			candidatePos++
+		}
+		converted := cachedConversion(cfg, alwaysBlockFRR, resources.PasswordSecrets, cache, isAdmissionCandidate)
+		if converted.raw != nil {
+			rawConfigs = append(rawConfigs, *converted.raw)
 		}
 
-		for _, b := range cfg.Spec.BGP.BFDProfiles {
-			frrBFDProfile := bfdProfileToFRR(b)
-			// Handling profiles local to the current config
-			if _, found := bfdProfiles[frrBFDProfile.Name]; found {
-				return nil, fmt.Errorf("duplicate bfd profile name %s in config %s", frrBFDProfile.Name, cfg.Name)
-			}
-			bfdProfiles[frrBFDProfile.Name] = frrBFDProfile
-
-			// Checking that profiles named after the same name in different configs carry the same
-			// values
+		// Cross-configuration BFD profile checks run before any router
+		// conversion error from this configuration, matching the original
+		// per-configuration ordering.
+		for _, frrBFDProfile := range converted.bfdProfiles {
 			old, found := bfdProfilesAllConfigs[frrBFDProfile.Name]
 			if found && !reflect.DeepEqual(old, frrBFDProfile) {
 				return nil, fmt.Errorf("duplicate bfd profile name %s with different values for config %s", frrBFDProfile.Name, cfg.Name)
 			}
-
 			if !found {
 				bfdProfilesAllConfigs[frrBFDProfile.Name] = frrBFDProfile
 			}
 		}
 
-		alwaysBlockFRR := alwaysBlockToFRR(alwaysBlock)
-		routersPrefixes := prefixesForVRFs(cfg.Spec.BGP.Routers)
+		if converted.err != nil {
+			return nil, converted.err
+		}
 
-		for _, r := range cfg.Spec.BGP.Routers {
-			if err := validatePrefixes(r.Prefixes); err != nil {
-				return nil, err
-			}
-
-			if err := validateImportVRFs(r, routersPrefixes); err != nil {
-				return nil, err
-			}
-
-			allPrefixes := make([]string, len(r.Prefixes))
-			copy(allPrefixes, r.Prefixes)
-
-			importedPrefixes, err := importedPrefixes(r, routersPrefixes)
-			if err != nil {
-				return nil, err
-			}
-			allPrefixes = append(allPrefixes, importedPrefixes...)
-
-			if err := validateOutgoingPrefixes(allPrefixes, r); err != nil {
-				return nil, err
-			}
-
-			routerCfg, err := routerToFRRConfig(r, alwaysBlockFRR, resources.PasswordSecrets, bfdProfiles, allPrefixes)
-			if err != nil {
-				return nil, err
-			}
-
-			if err := validateRouterConfig(routerCfg); err != nil {
-				return nil, err
-			}
-
-			curr, ok := routersForVRF[r.VRF]
+		for _, routerCfg := range converted.routers {
+			curr, ok := routersForVRF[routerCfg.VRF]
 			if !ok {
-				routersForVRF[r.VRF] = routerCfg
+				routersForVRF[routerCfg.VRF] = routerCfg
 				continue
 			}
 
-			curr, err = mergeRouterConfigs(curr, routerCfg)
+			curr, err := mergeRouterSettings(curr, routerCfg)
 			if err != nil {
 				return nil, err
 			}
 
-			routersForVRF[r.VRF] = curr
+			curr.IPV4Prefixes = append(curr.IPV4Prefixes, routerCfg.IPV4Prefixes...)
+			curr.IPV6Prefixes = append(curr.IPV6Prefixes, routerCfg.IPV6Prefixes...)
+			curr.ImportVRFs = append(curr.ImportVRFs, routerCfg.ImportVRFs...)
+			routersForVRF[routerCfg.VRF] = curr
 		}
 	}
 
+	// Only the final router needs a sorted union of routes from all inputs.
+	for _, r := range routersForVRF {
+		slices.Sort(r.IPV4Prefixes)
+		r.IPV4Prefixes = slices.Compact(r.IPV4Prefixes)
+		slices.Sort(r.IPV6Prefixes)
+		r.IPV6Prefixes = slices.Compact(r.IPV6Prefixes)
+		slices.Sort(r.ImportVRFs)
+		r.ImportVRFs = slices.Compact(r.ImportVRFs)
+	}
 	if err := validateEVPN(routersForVRF); err != nil {
 		return nil, err
 	}
@@ -129,6 +131,70 @@ func apiToFRR(resources ClusterResources, alwaysBlock []net.IPNet) (*frr.Config,
 	res.BFDProfiles = sortMapPtr(bfdProfilesAllConfigs)
 
 	return res, nil
+}
+
+// convertConfig performs the per-configuration part of apiToFRR: raw config,
+// BFD profile validation, and router conversion. It stops at the first error
+// and returns the BFD profiles processed before that error so the caller can
+// preserve the original cross-configuration check ordering.
+func convertConfig(cfg v1beta1.FRRConfiguration, alwaysBlock []frr.IncomingFilter, secrets map[string]corev1.Secret) *convertedConfig {
+	res := &convertedConfig{}
+	bfdProfiles := map[string]*frr.BFDProfile{}
+	if cfg.Spec.Raw.Config != "" {
+		raw := namedRawConfig{RawConfig: cfg.Spec.Raw, configName: cfg.Name}
+		res.raw = &raw
+	}
+
+	for _, b := range cfg.Spec.BGP.BFDProfiles {
+		frrBFDProfile := bfdProfileToFRR(b)
+		if _, found := bfdProfiles[frrBFDProfile.Name]; found {
+			res.err = fmt.Errorf("duplicate bfd profile name %s in config %s", frrBFDProfile.Name, cfg.Name)
+			return res
+		}
+		bfdProfiles[frrBFDProfile.Name] = frrBFDProfile
+		res.bfdProfiles = append(res.bfdProfiles, frrBFDProfile)
+	}
+
+	routersPrefixes := prefixesForVRFs(cfg.Spec.BGP.Routers)
+	for _, r := range cfg.Spec.BGP.Routers {
+		if err := validatePrefixes(r.Prefixes); err != nil {
+			res.err = err
+			return res
+		}
+
+		if err := validateImportVRFs(r, routersPrefixes); err != nil {
+			res.err = err
+			return res
+		}
+
+		allPrefixes := make([]string, len(r.Prefixes))
+		copy(allPrefixes, r.Prefixes)
+
+		imported, err := importedPrefixes(r, routersPrefixes)
+		if err != nil {
+			res.err = err
+			return res
+		}
+		allPrefixes = append(allPrefixes, imported...)
+
+		if err := validateOutgoingPrefixes(allPrefixes, r); err != nil {
+			res.err = err
+			return res
+		}
+
+		routerCfg, err := routerToFRRConfig(r, alwaysBlock, secrets, bfdProfiles, allPrefixes)
+		if err != nil {
+			res.err = err
+			return res
+		}
+
+		if err := validateRouterConfig(routerCfg); err != nil {
+			res.err = err
+			return res
+		}
+		res.routers = append(res.routers, routerCfg)
+	}
+	return res
 }
 
 func routerToFRRConfig(r v1beta1.Router, alwaysBlock []frr.IncomingFilter, secrets map[string]corev1.Secret, bfdProfiles map[string]*frr.BFDProfile, routerPrefixes []string) (*frr.RouterConfig, error) {

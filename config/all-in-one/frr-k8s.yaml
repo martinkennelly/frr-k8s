@@ -1118,9 +1118,18 @@ spec:
                   between the `FRRConfiguration`s resources and FRR's configuration,
                   contains "success" or an error.
                 type: string
+              lastConversionRevision:
+                description: |-
+                  LastConversionRevision identifies the selected FRRConfiguration revisions used for LastConversionResult.
+                  It is set when an OVN aggregate is selected.
+                type: string
               lastReloadResult:
                 description: LastReloadResult represents the status of the last configuration
                   update operation by FRR, contains "success" or an error.
+                type: string
+              lastReloadRevision:
+                description: LastReloadRevision identifies the input configuration
+                  attempted by the reloader.
                 type: string
               runningConfig:
                 description: RunningConfig represents the current FRR running config,
@@ -1847,7 +1856,8 @@ spec:
       - command:
         - /bin/sh
         - -c
-        - cp -f /frr-reloader.sh /etc/frr_reloader/
+        - cp -f /frr-reloader.sh /usr/lib/frr/frr-coalesce.py /usr/lib/frr/vtysh-bin/vtysh
+          /etc/frr_reloader/
         image: quay.io/metallb/frr-k8s:main
         name: cp-reloader
         volumeMounts:

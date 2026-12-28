@@ -21,6 +21,7 @@ type Neighbor struct {
 	RemoteAS       string
 	PrefixSent     int
 	PrefixReceived int
+	Families       map[string]FamilyPrefixCounters
 	Port           int
 	RemoteRouterID string
 	MsgStats       MessageStats
@@ -40,20 +41,25 @@ type Route struct {
 
 const bgpConnected = "Established"
 
+// FamilyPrefixCounters retains missing measurements separately from explicit zero.
+type FamilyPrefixCounters struct {
+	SentPrefixCounter     *int `json:"sentPrefixCounter"`
+	AcceptedPrefixCounter *int `json:"acceptedPrefixCounter"`
+}
+
 type FRRNeighbor struct {
-	BGPNeighborAddr   string       `json:"bgpNeighborAddr"`
-	RemoteAs          int          `json:"remoteAs"`
-	LocalAs           int          `json:"localAs"`
-	RemoteRouterID    string       `json:"remoteRouterId"`
-	BgpVersion        int          `json:"bgpVersion"`
-	BgpState          string       `json:"bgpState"`
-	PortForeign       int          `json:"portForeign"`
-	MsgStats          MessageStats `json:"messageStats"`
-	VRFName           string       `json:"vrf"`
-	AddressFamilyInfo map[string]struct {
-		SentPrefixCounter     int `json:"sentPrefixCounter"`
-		AcceptedPrefixCounter int `json:"acceptedPrefixCounter"`
-	} `json:"addressFamilyInfo"`
+	BGPNeighborAddr string       `json:"bgpNeighborAddr"`
+	RemoteAs        int          `json:"remoteAs"`
+	LocalAs         int          `json:"localAs"`
+	RemoteRouterID  string       `json:"remoteRouterId"`
+	BgpVersion      int          `json:"bgpVersion"`
+	BgpState        string       `json:"bgpState"`
+	PortForeign     int          `json:"portForeign"`
+	MsgStats        MessageStats `json:"messageStats"`
+	VRFName         string       `json:"vrf"`
+
+	AddressFamilyInfo map[string]FamilyPrefixCounters `json:"addressFamilyInfo"`
+
 	BFDInfo PeerBFDInfo `json:"peerBfdInfo"`
 }
 
@@ -115,6 +121,7 @@ type BFDPeer struct {
 }
 
 type BFDPeerCounters struct {
+	Vrf                 string `json:"vrf"`
 	Peer                string `json:"peer"`
 	ControlPacketInput  int    `json:"control-packet-input"`
 	ControlPacketOutput int    `json:"control-packet-output"`
@@ -123,6 +130,29 @@ type BFDPeerCounters struct {
 	SessionUpEvents     int    `json:"session-up"`
 	SessionDownEvents   int    `json:"session-down"`
 	ZebraNotifications  int    `json:"zebra-notifications"`
+}
+
+type EVPNVNI struct {
+	VNI       uint32
+	Type      string
+	Interface string
+	VRF       string
+	// FRR reuses these counts across VNI types: host MACs and ARP/ND entries for
+	// L2 VNIs, router MACs and next hops for L3 VNIs.
+	MACs        *uint64
+	Neighbors   *uint64
+	RemoteVTEPs *uint64
+}
+
+type FRREVPNVNI struct {
+	VNI       uint32  `json:"vni"`
+	Type      string  `json:"type"`
+	Interface string  `json:"vxlanIf"`
+	VRF       string  `json:"tenantVrf"`
+	MACs      *uint64 `json:"numMacs"`
+	Neighbors *uint64 `json:"numArpNd"`
+	// L3 VNIs report "n/a" instead of a numeric remote-VTEP count.
+	RemoteVTEPs json.RawMessage `json:"numRemoteVteps"`
 }
 
 // parseNeighbour takes the result of a show bgp neighbor x.y.w.z
@@ -147,8 +177,12 @@ func ParseNeighbour(vtyshRes string) (*Neighbor, error) {
 		prefixSent := 0
 		prefixReceived := 0
 		for _, s := range n.AddressFamilyInfo {
-			prefixSent += s.SentPrefixCounter
-			prefixReceived += s.AcceptedPrefixCounter
+			if s.SentPrefixCounter != nil {
+				prefixSent += *s.SentPrefixCounter
+			}
+			if s.AcceptedPrefixCounter != nil {
+				prefixReceived += *s.AcceptedPrefixCounter
+			}
 		}
 		return &Neighbor{
 			ID:             k,
@@ -158,6 +192,7 @@ func ParseNeighbour(vtyshRes string) (*Neighbor, error) {
 			RemoteAS:       strconv.Itoa(n.RemoteAs),
 			PrefixSent:     prefixSent,
 			PrefixReceived: prefixReceived,
+			Families:       n.AddressFamilyInfo,
 			Port:           n.PortForeign,
 			RemoteRouterID: n.RemoteRouterID,
 			MsgStats:       n.MsgStats,
@@ -167,42 +202,55 @@ func ParseNeighbour(vtyshRes string) (*Neighbor, error) {
 	return nil, errors.New("no peers were returned")
 }
 
-// parseNeighbour takes the result of a show bgp neighbor
-// and parses the informations related to all the neighbours.
+// ParseNeighbours parses the peers in one VRF of "show bgp vrf all neighbors json".
 func ParseNeighbours(vtyshRes string) ([]*Neighbor, error) {
-	toParse := map[string]FRRNeighbor{}
-	err := json.Unmarshal([]byte(vtyshRes), &toParse)
-	if err != nil {
-		return nil, errors.Join(err, errors.New("failed to parse vtysh response"))
+	var entries map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(vtyshRes), &entries); err != nil {
+		return nil, fmt.Errorf("parsing BGP neighbors: %w", err)
+	}
+	if entries == nil {
+		return nil, errors.New("null BGP neighbor list")
 	}
 
-	res := make([]*Neighbor, 0)
-	for k, n := range toParse {
-		connected := true
-		if n.BgpState != bgpConnected {
-			connected = false
+	// FRR puts VRF metadata alongside IP and interface peer keys.
+	delete(entries, "vrfId")
+	delete(entries, "vrfName")
+
+	neighbors := make([]*Neighbor, 0, len(entries))
+	for peerID, raw := range entries {
+		var peer *FRRNeighbor
+		if err := json.Unmarshal(raw, &peer); err != nil {
+			return nil, fmt.Errorf("parsing neighbor %q: %w", peerID, err)
 		}
-		prefixSent := 0
-		prefixReceived := 0
-		for _, s := range n.AddressFamilyInfo {
-			prefixSent += s.SentPrefixCounter
-			prefixReceived += s.AcceptedPrefixCounter
+		if peer == nil {
+			return nil, fmt.Errorf("null neighbor %q", peerID)
 		}
-		res = append(res, &Neighbor{
-			ID:             k,
-			BGPState:       n.BgpState,
-			Connected:      connected,
-			LocalAS:        strconv.Itoa(n.LocalAs),
-			RemoteAS:       strconv.Itoa(n.RemoteAs),
+
+		var prefixSent, prefixReceived int
+		for _, family := range peer.AddressFamilyInfo {
+			if family.SentPrefixCounter != nil {
+				prefixSent += *family.SentPrefixCounter
+			}
+			if family.AcceptedPrefixCounter != nil {
+				prefixReceived += *family.AcceptedPrefixCounter
+			}
+		}
+		neighbors = append(neighbors, &Neighbor{
+			ID:             peerID,
+			BGPState:       peer.BgpState,
+			Connected:      peer.BgpState == bgpConnected,
+			LocalAS:        strconv.Itoa(peer.LocalAs),
+			RemoteAS:       strconv.Itoa(peer.RemoteAs),
 			PrefixSent:     prefixSent,
 			PrefixReceived: prefixReceived,
-			Port:           n.PortForeign,
-			RemoteRouterID: n.RemoteRouterID,
-			MsgStats:       n.MsgStats,
-			BFDStatus:      n.BFDInfo.Status,
+			Families:       peer.AddressFamilyInfo,
+			Port:           peer.PortForeign,
+			RemoteRouterID: peer.RemoteRouterID,
+			MsgStats:       peer.MsgStats,
+			BFDStatus:      peer.BFDInfo.Status,
 		})
 	}
-	return res, nil
+	return neighbors, nil
 }
 
 // parseRoute takes the result of a show bgp ipv4 / ipv6
@@ -260,15 +308,49 @@ func ParseBFDPeers(vtyshRes string) ([]BFDPeer, error) {
 }
 
 func ParseVRFs(vtyshRes string) ([]string, error) {
-	vrfs := map[string]interface{}{}
+	vrfs := struct {
+		VRFs map[string]json.RawMessage `json:"vrfs"`
+	}{}
 	err := json.Unmarshal([]byte(vtyshRes), &vrfs)
 	if err != nil {
 		return nil, errors.Join(err, errors.New("parseVRFs: failed to parse vtysh response"))
 	}
 	res := make([]string, 0)
-	for v := range vrfs {
+	for v := range vrfs.VRFs {
 		res = append(res, v)
 	}
 	sort.Strings(res)
+	return res, nil
+}
+
+// ParseEVPNVNIs takes the result of a show evpn vni json.
+// An empty object is valid when EVPN is disabled or has no VNIs.
+func ParseEVPNVNIs(vtyshRes string) ([]EVPNVNI, error) {
+	toParse := map[string]FRREVPNVNI{}
+	err := json.Unmarshal([]byte(vtyshRes), &toParse)
+	if err != nil {
+		return nil, errors.Join(err, errors.New("failed to parse vtysh response"))
+	}
+	res := make([]EVPNVNI, 0)
+	for key, v := range toParse {
+		if v.Type != "L2" && v.Type != "L3" {
+			return nil, fmt.Errorf("unknown type %q for EVPN VNI %s", v.Type, key)
+		}
+		var remote *uint64
+		if v.Type == "L2" && len(v.RemoteVTEPs) != 0 {
+			if err := json.Unmarshal(v.RemoteVTEPs, &remote); err != nil {
+				return nil, errors.Join(err, fmt.Errorf("failed to parse remote VTEP count for VNI %s", key))
+			}
+		}
+		res = append(res, EVPNVNI{
+			VNI:         v.VNI,
+			Type:        v.Type,
+			Interface:   v.Interface,
+			VRF:         v.VRF,
+			MACs:        v.MACs,
+			Neighbors:   v.Neighbors,
+			RemoteVTEPs: remote,
+		})
+	}
 	return res, nil
 }

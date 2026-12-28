@@ -3,6 +3,7 @@
 package webhooks
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -39,8 +40,10 @@ func TestValidateMixedPasswordConfigurations(t *testing.T) {
 	})
 
 	originalNodes, originalConfigs, originalValidate, originalLogger := getNodes, getFRRConfigurations, Validate, Logger
+	originalIndexer := hostnameIndexer
 	t.Cleanup(func() {
 		getNodes, getFRRConfigurations, Validate, Logger = originalNodes, originalConfigs, originalValidate, originalLogger
+		hostnameIndexer = originalIndexer
 	})
 	Logger = log.NewNopLogger()
 	Validate = controller.Validate
@@ -75,31 +78,38 @@ func TestValidateMixedPasswordConfigurations(t *testing.T) {
 			wantErr: "multiple passwords specified for 192.168.111.1",
 		},
 	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			existing := (&v1beta1.FRRConfigurationList{Items: test.existing}).DeepCopy()
-			beforeExisting := existing.DeepCopy()
-			config := test.config.DeepCopy()
-			beforeConfig := config.DeepCopy()
-			getFRRConfigurations = func() (*v1beta1.FRRConfigurationList, error) { return existing, nil }
-			var err error
-			if test.update {
-				_, err = validateConfigUpdate(config)
-			} else {
-				_, err = validateConfigCreate(config)
-			}
-			if test.wantErr == "" && err != nil {
-				t.Errorf("unexpected admission error: %v", err)
-			}
-			if test.wantErr != "" && (err == nil || !strings.Contains(err.Error(), test.wantErr)) {
-				t.Errorf("expected error containing %q, got %v", test.wantErr, err)
-			}
-			if diff := cmp.Diff(beforeExisting, existing); diff != "" {
-				t.Errorf("admission changed existing configurations (-before +after):\n%s", diff)
-			}
-			if diff := cmp.Diff(beforeConfig, config); diff != "" {
-				t.Errorf("admission changed requested configuration (-before +after):\n%s", diff)
-			}
-		})
+	for _, indexed := range []bool{false, true} {
+		for _, test := range tests {
+			t.Run(fmt.Sprintf("%s/hostname-index=%t", test.name, indexed), func(t *testing.T) {
+				existing := (&v1beta1.FRRConfigurationList{Items: test.existing}).DeepCopy()
+				beforeExisting := existing.DeepCopy()
+				config := test.config.DeepCopy()
+				beforeConfig := config.DeepCopy()
+				getFRRConfigurations = func() (*v1beta1.FRRConfigurationList, error) { return existing, nil }
+				if indexed {
+					hostnameIndexer = newHostnameIndexer(t, existing.Items)
+				} else {
+					hostnameIndexer = nil
+				}
+				var err error
+				if test.update {
+					_, err = validateConfigUpdate(config)
+				} else {
+					_, err = validateConfigCreate(config)
+				}
+				if test.wantErr == "" && err != nil {
+					t.Errorf("unexpected admission error: %v", err)
+				}
+				if test.wantErr != "" && (err == nil || !strings.Contains(err.Error(), test.wantErr)) {
+					t.Errorf("expected error containing %q, got %v", test.wantErr, err)
+				}
+				if diff := cmp.Diff(beforeExisting, existing); diff != "" {
+					t.Errorf("admission changed existing configurations (-before +after):\n%s", diff)
+				}
+				if diff := cmp.Diff(beforeConfig, config); diff != "" {
+					t.Errorf("admission changed requested configuration (-before +after):\n%s", diff)
+				}
+			})
+		}
 	}
 }

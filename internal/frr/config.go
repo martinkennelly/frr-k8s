@@ -7,7 +7,9 @@ import (
 	"context"
 	"embed"
 	"fmt"
+	"hash/fnv"
 	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"sort"
@@ -35,11 +37,12 @@ var (
 )
 
 type Config struct {
-	Loglevel    Level
-	Hostname    string
-	Routers     []*RouterConfig
-	BFDProfiles []BFDProfile
-	ExtraConfig string
+	Loglevel      Level
+	Hostname      string
+	Routers       []*RouterConfig
+	BFDProfiles   []BFDProfile
+	ExtraConfig   string
+	InputRevision string
 }
 
 type reloadEvent struct {
@@ -56,6 +59,48 @@ type RouterConfig struct {
 	IPV6Prefixes []string
 	ImportVRFs   []string
 	EVPN         *EVPNConfig
+}
+
+// HasIPv4 reports whether the router has any IPv4 unicast configuration that
+// can use routes imported from another VRF.
+func (r *RouterConfig) HasIPv4() bool {
+	// EVPN and user-provided extra config may use either family in ways the
+	// structured fields do not describe, so keep the historical behavior.
+	if r.EVPN != nil {
+		return true
+	}
+	if len(r.IPV4Prefixes) > 0 {
+		return true
+	}
+	for _, n := range r.Neighbors {
+		if n.IPFamily != ipfamily.IPv4 && n.IPFamily != ipfamily.DualStack {
+			continue
+		}
+		if len(n.AddressFamilies) == 0 || slices.Contains(n.AddressFamilies, string(v1beta1.AddressFamilyUnicast)) {
+			return true
+		}
+	}
+	return false
+}
+
+// HasIPv6 reports whether the router has any IPv6 unicast configuration that
+// can use routes imported from another VRF.
+func (r *RouterConfig) HasIPv6() bool {
+	if r.EVPN != nil {
+		return true
+	}
+	if len(r.IPV6Prefixes) > 0 {
+		return true
+	}
+	for _, n := range r.Neighbors {
+		if n.IPFamily != ipfamily.IPv6 && n.IPFamily != ipfamily.DualStack {
+			continue
+		}
+		if len(n.AddressFamilies) == 0 || slices.Contains(n.AddressFamilies, string(v1beta1.AddressFamilyUnicast)) {
+			return true
+		}
+	}
+	return false
 }
 
 type BFDProfile struct {
@@ -265,6 +310,7 @@ type L3VNI struct {
 // 'globalConfigTemplate' using 'data'.
 func templateConfig(data interface{}) (string, error) {
 	counterMap := map[string]int{}
+	prefixSequences := map[string]map[int]struct{}{}
 	t, err := template.New("frr.tmpl").Funcs(
 		template.FuncMap{
 			"counter": func(counterName string) int {
@@ -272,6 +318,32 @@ func templateConfig(data interface{}) (string, error) {
 				counter++
 				counterMap[counterName] = counter
 				return counter
+			},
+			// Exact outbound prefixes are order-independent. Stable sequence
+			// numbers keep an addition or removal from renumbering the whole list.
+			"prefixSeq": func(prefixListName, prefix string) int {
+				used := prefixSequences[prefixListName]
+				if used == nil {
+					used = map[int]struct{}{}
+					prefixSequences[prefixListName] = used
+				}
+				hash := fnv.New32a()
+				_, _ = hash.Write([]byte(prefix))
+				seq := int(hash.Sum32() & 0x7fffffff)
+				if seq == 0 {
+					seq = 1
+				}
+				for {
+					if _, exists := used[seq]; !exists {
+						used[seq] = struct{}{}
+						return seq
+					}
+					if seq == 0x7fffffff {
+						seq = 1
+					} else {
+						seq++
+					}
+				}
 			},
 			"frrIPFamily": func(ipFamily ipfamily.Family) string {
 				if ipFamily == "ipv6" {
@@ -358,7 +430,16 @@ func templateConfig(data interface{}) (string, error) {
 // writeConfigFile writes the FRR configuration file (represented as a string)
 // to 'filename'.
 func writeConfig(config string, filename string) error {
-	return os.WriteFile(filename, []byte(config), 0600)
+	file, err := os.CreateTemp(filepath.Dir(filename), ".frr-config-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(file.Name())
+	_, writeErr := file.WriteString(config)
+	if err := errors.Join(writeErr, file.Close()); err != nil {
+		return err
+	}
+	return os.Rename(file.Name(), filename)
 }
 
 // reloadConfig requests that FRR reloads the configuration file. This is
@@ -404,6 +485,9 @@ func generateAndReloadConfigFile(config *Config) error {
 		level.Error(l).Log("op", "reload", "error", err, "cause", "template", "config", config)
 		return err
 	}
+	if config.InputRevision != "" {
+		configString = "! frr-k8s-input-revision: " + config.InputRevision + "\n" + configString
+	}
 	err = writeConfig(configString, configFileName)
 	if err != nil {
 		level.Error(l).Log("op", "reload", "error", err, "cause", "writeConfig", "config", config)
@@ -418,9 +502,9 @@ func generateAndReloadConfigFile(config *Config) error {
 	return nil
 }
 
-// debouncer takes a function that processes an Config, a channel where
-// the update requests are sent, and squashes any requests coming in a given timeframe
-// as a single request.
+// debouncer takes a function that processes a Config and a channel where update
+// requests are sent. It waits for a quiet period before processing the latest
+// config so a stream of updates does not trigger reloads of stale snapshots.
 func debouncer(ctx context.Context, body func(config *Config) error,
 	reload <-chan reloadEvent,
 	reloadInterval time.Duration,
@@ -429,7 +513,21 @@ func debouncer(ctx context.Context, body func(config *Config) error,
 	go func() {
 		var config *Config
 		var timeOut <-chan time.Time
-		timerSet := false
+		var timer *time.Timer
+		resetTimer := func(d time.Duration) {
+			if timer == nil {
+				timer = time.NewTimer(d)
+			} else {
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				timer.Reset(d)
+			}
+			timeOut = timer.C
+		}
 		for {
 			select {
 			case newCfg, ok := <-reload:
@@ -447,19 +545,18 @@ func debouncer(ctx context.Context, body func(config *Config) error,
 				if !newCfg.useOld {
 					config = newCfg.config
 				}
-				if !timerSet {
-					timeOut = time.After(reloadInterval)
-					timerSet = true
-				}
+				resetTimer(reloadInterval)
 			case <-timeOut:
 				err := body(config)
 				if err != nil {
-					timeOut = time.After(failureRetryInterval)
-					timerSet = true
+					resetTimer(failureRetryInterval)
 					continue
 				}
-				timerSet = false
+				timeOut = nil
 			case <-ctx.Done():
+				if timer != nil {
+					timer.Stop()
+				}
 				return
 			}
 		}

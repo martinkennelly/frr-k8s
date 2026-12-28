@@ -3,6 +3,8 @@
 package collector
 
 import (
+	"cmp"
+
 	"github.com/go-kit/log"
 	"github.com/go-kit/log/level"
 	"github.com/metallb/frr-k8s/cmd/metrics/vtysh"
@@ -13,6 +15,8 @@ import (
 const subsystem = "bfd"
 
 var (
+	bfdSuccessDesc = scrapeSuccessDesc("bfd")
+
 	bfdSessionUpDesc = prometheus.NewDesc(
 		prometheus.BuildFQName(Namespace, subsystem, SessionUp.Name),
 		"BFD session state (1 is up, 0 is down)",
@@ -75,9 +79,9 @@ type bfd struct {
 	frrCli vtysh.Cli
 }
 
-func NewBFD(l log.Logger) prometheus.Collector {
+func NewBFD(l log.Logger, cli vtysh.Cli) prometheus.Collector {
 	log := log.With(l, "collector", subsystem)
-	return &bfd{Log: log, frrCli: vtysh.Run}
+	return &bfd{Log: log, frrCli: cli}
 }
 
 func mockNewBFD(l log.Logger) *bfd {
@@ -86,6 +90,7 @@ func mockNewBFD(l log.Logger) *bfd {
 }
 
 func (c *bfd) Describe(ch chan<- *prometheus.Desc) {
+	ch <- bfdSuccessDesc
 	ch <- bfdSessionUpDesc
 	ch <- controlPacketInputDesc
 	ch <- controlPacketOutputDesc
@@ -97,6 +102,11 @@ func (c *bfd) Describe(ch chan<- *prometheus.Desc) {
 }
 
 func (c *bfd) Collect(ch chan<- prometheus.Metric) {
+	success := 0.0
+	defer func() {
+		ch <- prometheus.MustNewConstMetric(bfdSuccessDesc, prometheus.GaugeValue, success)
+	}()
+
 	peers, err := vtysh.GetBFDPeers(c.frrCli)
 	if err != nil {
 		level.Error(c.Log).Log("error", err, "msg", "failed to fetch BFD peers from FRR")
@@ -112,31 +122,30 @@ func (c *bfd) Collect(ch chan<- prometheus.Metric) {
 	}
 
 	updatePeersCountersMetrics(ch, peersCounters)
+	success = 1
 }
 
-func updatePeersMetrics(ch chan<- prometheus.Metric, peersPerVRF map[string][]frr.BFDPeer) {
-	for vrf, peers := range peersPerVRF {
-		for _, p := range peers {
-			sessionUp := 1
-			if p.Status != "up" {
-				sessionUp = 0
-			}
-
-			ch <- prometheus.MustNewConstMetric(bfdSessionUpDesc, prometheus.GaugeValue, float64(sessionUp), p.Peer, vrf)
+func updatePeersMetrics(ch chan<- prometheus.Metric, peers []frr.BFDPeer) {
+	for _, p := range peers {
+		vrf := cmp.Or(p.Vrf, "default")
+		sessionUp := 1
+		if p.Status != "up" {
+			sessionUp = 0
 		}
+
+		ch <- prometheus.MustNewConstMetric(bfdSessionUpDesc, prometheus.GaugeValue, float64(sessionUp), p.Peer, vrf)
 	}
 }
 
-func updatePeersCountersMetrics(ch chan<- prometheus.Metric, peersCountersPerVRF map[string][]frr.BFDPeerCounters) {
-	for vrf, peersCounters := range peersCountersPerVRF {
-		for _, p := range peersCounters {
-			ch <- prometheus.MustNewConstMetric(controlPacketInputDesc, prometheus.CounterValue, float64(p.ControlPacketInput), p.Peer, vrf)
-			ch <- prometheus.MustNewConstMetric(controlPacketOutputDesc, prometheus.CounterValue, float64(p.ControlPacketOutput), p.Peer, vrf)
-			ch <- prometheus.MustNewConstMetric(echoPacketInputDesc, prometheus.CounterValue, float64(p.EchoPacketInput), p.Peer, vrf)
-			ch <- prometheus.MustNewConstMetric(echoPacketOutputDesc, prometheus.CounterValue, float64(p.EchoPacketOutput), p.Peer, vrf)
-			ch <- prometheus.MustNewConstMetric(sessionUpEventsDesc, prometheus.CounterValue, float64(p.SessionUpEvents), p.Peer, vrf)
-			ch <- prometheus.MustNewConstMetric(sessionDownEventsDesc, prometheus.CounterValue, float64(p.SessionDownEvents), p.Peer, vrf)
-			ch <- prometheus.MustNewConstMetric(zebraNotificationsDesc, prometheus.CounterValue, float64(p.ZebraNotifications), p.Peer, vrf)
-		}
+func updatePeersCountersMetrics(ch chan<- prometheus.Metric, peersCounters []frr.BFDPeerCounters) {
+	for _, p := range peersCounters {
+		vrf := cmp.Or(p.Vrf, "default")
+		ch <- prometheus.MustNewConstMetric(controlPacketInputDesc, prometheus.CounterValue, float64(p.ControlPacketInput), p.Peer, vrf)
+		ch <- prometheus.MustNewConstMetric(controlPacketOutputDesc, prometheus.CounterValue, float64(p.ControlPacketOutput), p.Peer, vrf)
+		ch <- prometheus.MustNewConstMetric(echoPacketInputDesc, prometheus.CounterValue, float64(p.EchoPacketInput), p.Peer, vrf)
+		ch <- prometheus.MustNewConstMetric(echoPacketOutputDesc, prometheus.CounterValue, float64(p.EchoPacketOutput), p.Peer, vrf)
+		ch <- prometheus.MustNewConstMetric(sessionUpEventsDesc, prometheus.CounterValue, float64(p.SessionUpEvents), p.Peer, vrf)
+		ch <- prometheus.MustNewConstMetric(sessionDownEventsDesc, prometheus.CounterValue, float64(p.SessionDownEvents), p.Peer, vrf)
+		ch <- prometheus.MustNewConstMetric(zebraNotificationsDesc, prometheus.CounterValue, float64(p.ZebraNotifications), p.Peer, vrf)
 	}
 }

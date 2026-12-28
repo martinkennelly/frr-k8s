@@ -448,6 +448,8 @@ _Appears in:_
 | `runningConfig` _string_ | RunningConfig represents the current FRR running config, which is the configuration the FRR instance is currently running with. |  |  |
 | `lastConversionResult` _string_ | LastConversionResult is the status of the last translation between the `FRRConfiguration`s resources and FRR's configuration, contains "success" or an error. |  |  |
 | `lastReloadResult` _string_ | LastReloadResult represents the status of the last configuration update operation by FRR, contains "success" or an error. |  |  |
+| `lastConversionRevision` _string_ | LastConversionRevision identifies the selected FRRConfiguration revisions used for LastConversionResult.<br />It is set when an OVN aggregate is selected. |  |  |
+| `lastReloadRevision` _string_ | LastReloadRevision identifies the input configuration attempted by the reloader. |  |  |
 
 
 #### Import

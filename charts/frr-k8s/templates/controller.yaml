@@ -4,7 +4,7 @@ apiVersion: v1
 kind: ConfigMap
 metadata:
   name: {{ template "frrk8s.fullname" . }}-frr-startup
-  namespace: {{ .Release.Namespace | quote }}
+  namespace: {{ include "frrk8s.namespace" . | quote }}
   labels:
     {{- include "frrk8s.labels" . | nindent 4 }}
     app.kubernetes.io/component: frr-k8s
@@ -105,7 +105,7 @@ apiVersion: apps/v1
 kind: DaemonSet
 metadata:
   name: {{ template "frrk8s.fullname" . }}
-  namespace: {{ .Release.Namespace | quote }}
+  namespace: {{ include "frrk8s.namespace" . | quote }}
   labels:
     {{- include "frrk8s.labels" . | nindent 4 }}
     app.kubernetes.io/component: frr-k8s
@@ -179,10 +179,10 @@ spec:
           resources:
             {{- toYaml . | nindent 12 }}
           {{- end }}
-        # Copies the reloader to the shared volume between the speaker and reloader.
+        # Copies the reloader and its vtysh coalescer to the shared volume.
         - name: cp-reloader
           image: {{ .Values.frrk8s.image.repository }}:{{ .Values.frrk8s.image.tag | default .Chart.AppVersion }}
-          command: ["/bin/sh", "-c", "cp -f /frr-reloader.sh /etc/frr_reloader/"]
+          command: ["/bin/sh", "-c", "cp -f /frr-reloader.sh /usr/lib/frr/frr-coalesce.py /usr/lib/frr/vtysh-bin/vtysh /etc/frr_reloader/"]
           volumeMounts:
             - name: reloader
               mountPath: /etc/frr_reloader
