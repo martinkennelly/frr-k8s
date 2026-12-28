@@ -224,10 +224,10 @@ spec:
               mountPath: /tmp/frr
             - name: frr-conf
               mountPath: /etc/frr
-        # Copies the reloader to the shared volume between the k8s-frr controller and reloader.
+        # Copies the reloader and its vtysh coalescer to the shared volume.
         - name: cp-reloader
           image: controller:latest
-          command: ["/bin/sh", "-c", "cp -f /frr-reloader.sh /etc/frr_reloader/"]
+          command: ["/bin/sh", "-c", "cp -f /frr-reloader.sh /usr/lib/frr/frr-coalesce.py /usr/lib/frr/vtysh-bin/vtysh /etc/frr_reloader/"]
           volumeMounts:
             - name: reloader
               mountPath: /etc/frr_reloader
