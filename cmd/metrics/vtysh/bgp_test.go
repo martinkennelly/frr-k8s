@@ -3,6 +3,7 @@
 package vtysh
 
 import (
+	"fmt"
 	"slices"
 	"testing"
 )
@@ -51,7 +52,6 @@ func TestGetBGPNeighborsRejectsIncompleteSnapshot(t *testing.T) {
 		data string
 	}{
 		{"invalid JSON", `{"default":`},
-		{"missing VRF", `{"default":{}}`},
 		{"null VRF", `{"default":{},"red":null}`},
 		{"null peer", `{"default":{},"red":{"net1":null}}`},
 		{"invalid peer", `{"default":{},"red":{"net1":"invalid"}}`},
@@ -74,5 +74,78 @@ func TestGetBGPNeighborsRejectsIncompleteSnapshot(t *testing.T) {
 				t.Fatalf("expected an error and no partial results, got %v, %v", neighbors, err)
 			}
 		})
+	}
+}
+
+func TestGetBGPNeighborsConfirmsOmittedVRF(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name      string
+		response  string
+		wantPeers int
+	}{
+		{name: "empty after router removal", response: `{}`, wantPeers: 0},
+		{
+			name:      "peers returned by fallback",
+			response:  `{"192.0.2.1":{"bgpState":"Established"}}`,
+			wantPeers: 1,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var calls []string
+			neighbors, err := GetBGPNeighbors(func(command string) (string, error) {
+				calls = append(calls, command)
+				switch command {
+				case "show bgp vrfs json":
+					return `{"vrfs":{"default":{},"red":{}}}`, nil
+				case "show bgp vrf all neighbors json":
+					return `{"default":{}}`, nil
+				case "show bgp vrf red neighbors json":
+					return tc.response, nil
+				default:
+					t.Fatalf("unexpected command %q", command)
+					return "", nil
+				}
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			wantCalls := []string{
+				"show bgp vrfs json",
+				"show bgp vrf all neighbors json",
+				"show bgp vrf red neighbors json",
+			}
+			if !slices.Equal(calls, wantCalls) {
+				t.Fatalf("got calls %v, want %v", calls, wantCalls)
+			}
+			if peers, ok := neighbors["red"]; !ok || len(peers) != tc.wantPeers {
+				t.Fatalf("expected red with %d peers, got %v", tc.wantPeers, neighbors)
+			}
+		})
+	}
+}
+
+func TestGetBGPNeighborsRejectsFailedOmittedVRFConfirmation(t *testing.T) {
+	t.Parallel()
+
+	neighbors, err := GetBGPNeighbors(func(command string) (string, error) {
+		switch command {
+		case "show bgp vrfs json":
+			return `{"vrfs":{"default":{}}}`, nil
+		case "show bgp vrf all neighbors json":
+			return `{}`, nil
+		case "show bgp vrf default neighbors json":
+			return "", fmt.Errorf("vtysh failed")
+		default:
+			t.Fatalf("unexpected command %q", command)
+			return "", nil
+		}
+	})
+	if err == nil || neighbors != nil {
+		t.Fatalf("expected an error and no partial results, got %v, %v", neighbors, err)
 	}
 }

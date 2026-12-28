@@ -35,7 +35,15 @@ func GetBGPNeighbors(frrCli Cli) (map[string][]*frr.Neighbor, error) {
 	for _, vrf := range vrfs {
 		rawPeers, ok := rawByVRF[vrf]
 		if !ok {
-			return nil, fmt.Errorf("BGP neighbors missing VRF %q", vrf)
+			// FRR omits VRFs without a BGP instance from the bulk response.
+			// The inventory can also become stale if a reload removes the
+			// instance between our two queries. Confirm the VRF directly
+			// before treating it as empty.
+			response, err := frrCli(fmt.Sprintf("show bgp vrf %s neighbors json", vrf))
+			if err != nil {
+				return nil, fmt.Errorf("fetching BGP neighbors for VRF %q: %w", vrf, err)
+			}
+			rawPeers = json.RawMessage(response)
 		}
 		peers, err := frr.ParseNeighbours(string(rawPeers))
 		if err != nil {
