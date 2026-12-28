@@ -11,8 +11,8 @@ import (
 )
 
 const (
-	// hostnameIndexName is the name of the FRRConfiguration informer index
-	// that buckets configurations by their exact hostname MatchLabel.
+	// The hostnameIndexName index buckets FRRConfiguration objects by their
+	// exact hostname MatchLabel.
 	hostnameIndexName = "webhook-hostname"
 	hostnameLabel     = "kubernetes.io/hostname"
 	genericBucket     = "generic"

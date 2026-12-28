@@ -164,7 +164,7 @@ func (r *FRRStateReconciler) mirrorRevisions(ctx context.Context, state *frrk8sv
 	}
 	setAnnotation(state.Annotations, conversionRevisionAnnotation, wantConversion)
 	setAnnotation(state.Annotations, reloadRevisionAnnotation, wantReload)
-	return r.Client.Patch(ctx, state, patch)
+	return r.Patch(ctx, state, patch)
 }
 
 func setAnnotation(annotations map[string]string, key, value string) {

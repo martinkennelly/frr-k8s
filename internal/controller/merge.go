@@ -112,9 +112,9 @@ func mergeIntoNeighbor(dest, src *frr.NeighborConfig) error {
 // The destination belongs to the merged neighbor. During validation
 // a neighbor can also be merged with itself.
 func unionPrefixes(dst, src []string) []string {
-	merged := append(dst, src...)
-	slices.Sort(merged)
-	return slices.Compact(merged)
+	dst = append(dst, src...)
+	slices.Sort(dst)
+	return slices.Compact(dst)
 }
 
 func mergeAllowedOut(r, toMerge frr.AllowedOut) (frr.AllowedOut, error) {

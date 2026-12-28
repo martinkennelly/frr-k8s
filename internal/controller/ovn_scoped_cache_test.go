@@ -44,18 +44,11 @@ func testNodeLabels() map[string]string {
 	}
 }
 
-func otherNodeLabels() map[string]string {
-	return map[string]string{
-		kubernetesHostnameLabel:          testOtherHost,
-		"node-role.kubernetes.io/worker": "",
-	}
-}
-
-func testConfig(name, namespace, nodeLabel string, selector metav1.LabelSelector) frrk8sv1beta1.FRRConfiguration {
+func testConfig(name, nodeLabel string, selector metav1.LabelSelector) frrk8sv1beta1.FRRConfiguration {
 	cfg := frrk8sv1beta1.FRRConfiguration{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      name,
-			Namespace: namespace,
+			Namespace: "ns",
 			UID:       types.UID(name + "-uid"),
 		},
 		Spec: frrk8sv1beta1.FRRConfigurationSpec{NodeSelector: selector},
@@ -136,9 +129,9 @@ func TestNodeLabelSelectors(t *testing.T) {
 }
 
 func TestMergeFRRConfigurationsLifecycle(t *testing.T) {
-	localLabeled := testConfig("local", "ns", testLabelValue, hostnameSelector(testHostname))
-	unlabeled := testConfig("unlabeled", "ns", "", unlabeledSelector())
-	multiNode := testConfig("multi", "ns", "", roleSelector())
+	localLabeled := testConfig("local", testLabelValue, hostnameSelector(testHostname))
+	unlabeled := testConfig("unlabeled", "", unlabeledSelector())
+	multiNode := testConfig("multi", "", roleSelector())
 
 	t.Run("unlabeled and local labeled configs are unioned", func(t *testing.T) {
 		merged, err := mergeFRRConfigurations(
@@ -154,7 +147,7 @@ func TestMergeFRRConfigurationsLifecycle(t *testing.T) {
 	})
 
 	t.Run("labeled multi-node config is rejected", func(t *testing.T) {
-		invalid := testConfig("labeled-multi", "ns", testLabelValue, roleSelector())
+		invalid := testConfig("labeled-multi", testLabelValue, roleSelector())
 		_, err := mergeFRRConfigurations(
 			[]frrk8sv1beta1.FRRConfiguration{invalid}, nil,
 			testNodeLabels(), testLabelKey, testLabelValue)
@@ -164,7 +157,7 @@ func TestMergeFRRConfigurationsLifecycle(t *testing.T) {
 	})
 
 	t.Run("labeled matchExpressions config is rejected", func(t *testing.T) {
-		invalid := testConfig("labeled-expr", "ns", testLabelValue, metav1.LabelSelector{
+		invalid := testConfig("labeled-expr", testLabelValue, metav1.LabelSelector{
 			MatchLabels: map[string]string{kubernetesHostnameLabel: testHostname},
 			MatchExpressions: []metav1.LabelSelectorRequirement{{
 				Key:      "node-role.kubernetes.io/worker",
@@ -180,7 +173,7 @@ func TestMergeFRRConfigurationsLifecycle(t *testing.T) {
 	})
 
 	t.Run("labeled config pinned to another hostname is skipped", func(t *testing.T) {
-		stale := testConfig("wrong-host", "ns", testLabelValue, hostnameSelector(testOtherHost))
+		stale := testConfig("wrong-host", testLabelValue, hostnameSelector(testOtherHost))
 		merged, err := mergeFRRConfigurations(
 			[]frrk8sv1beta1.FRRConfiguration{stale}, nil,
 			testNodeLabels(), testLabelKey, testLabelValue)
@@ -212,7 +205,7 @@ func TestMergeFRRConfigurationsLifecycle(t *testing.T) {
 	})
 
 	t.Run("recreated config prefers the newer UID", func(t *testing.T) {
-		oldCfg := testConfig("recreated", "ns", testLabelValue, hostnameSelector(testHostname))
+		oldCfg := testConfig("recreated", testLabelValue, hostnameSelector(testHostname))
 		oldCfg.UID = "old"
 		oldCfg.CreationTimestamp = metav1.NewTime(time.Now().Add(-time.Hour))
 		newCfg := oldCfg.DeepCopy()
@@ -262,11 +255,11 @@ func TestTwoCacheUnionMatchesFullList(t *testing.T) {
 	const cudnCount = 100
 	local := make([]frrk8sv1beta1.FRRConfiguration, 0, cudnCount)
 	unlabeled := []frrk8sv1beta1.FRRConfiguration{
-		testConfig("template", "ns", "", unlabeledSelector()),
-		testConfig("receive", "ns", "", unlabeledSelector()),
+		testConfig("template", "", unlabeledSelector()),
+		testConfig("receive", "", unlabeledSelector()),
 	}
 	for i := 0; i < cudnCount; i++ {
-		local = append(local, testConfig(fmt.Sprintf("cudn-%d-local", i), "ns", testLabelValue, hostnameSelector(testHostname)))
+		local = append(local, testConfig(fmt.Sprintf("cudn-%d-local", i), testLabelValue, hostnameSelector(testHostname)))
 	}
 	// Other nodes' per-node configs are present in the legacy
 	// namespace-wide list but unreachable through either cache selector.
@@ -274,7 +267,7 @@ func TestTwoCacheUnionMatchesFullList(t *testing.T) {
 	// full-list and two-cache selections must be identical.
 	otherNode := make([]frrk8sv1beta1.FRRConfiguration, 0, cudnCount)
 	for i := 0; i < cudnCount; i++ {
-		otherNode = append(otherNode, testConfig(fmt.Sprintf("cudn-%d-other", i), "ns", testOtherNode, hostnameSelector(testOtherHost)))
+		otherNode = append(otherNode, testConfig(fmt.Sprintf("cudn-%d-other", i), testOtherNode, hostnameSelector(testOtherHost)))
 	}
 
 	nodeLabels := testNodeLabels()
@@ -309,7 +302,7 @@ func TestTwoCacheUnionMatchesFullList(t *testing.T) {
 	compare(primary, fallback)
 
 	// OVN label backfill: an unlabeled config becomes local-labeled.
-	backfilled := testConfig("backfilled", "ns", "", unlabeledSelector())
+	backfilled := testConfig("backfilled", "", unlabeledSelector())
 	fallback = append(fallback, backfilled)
 	compare(primary, fallback)
 	backfilled.Labels = map[string]string{testLabelKey: testLabelValue}
@@ -343,7 +336,7 @@ func TestMergeExcludesOtherNodeLabeledConfigs(t *testing.T) {
 	// The cache selectors make another node's labeled config unreachable in
 	// normal operation. The merge still fails safe if a stale or
 	// misconfigured cache surfaces one.
-	other := testConfig("other", "ns", testOtherNode, hostnameSelector(testOtherHost))
+	other := testConfig("other", testOtherNode, hostnameSelector(testOtherHost))
 	for _, tc := range []struct {
 		name     string
 		primary  []frrk8sv1beta1.FRRConfiguration
@@ -366,11 +359,11 @@ func TestMergeExcludesOtherNodeLabeledConfigs(t *testing.T) {
 }
 
 func TestHostnameChange(t *testing.T) {
-	localLabeled := testConfig("local", "ns", testLabelValue, hostnameSelector(testHostname))
-	unlabeled := testConfig("unlabeled", "ns", "", unlabeledSelector())
+	localLabeled := testConfig("local", testLabelValue, hostnameSelector(testHostname))
+	unlabeled := testConfig("unlabeled", "", unlabeledSelector())
 
 	changedLabels := map[string]string{kubernetesHostnameLabel: "new-hostname.example.org"}
-	changed := testConfig("changed", "ns", testLabelValue, hostnameSelector("new-hostname.example.org"))
+	changed := testConfig("changed", testLabelValue, hostnameSelector("new-hostname.example.org"))
 	merged, err := mergeFRRConfigurations(
 		[]frrk8sv1beta1.FRRConfiguration{localLabeled, changed},
 		[]frrk8sv1beta1.FRRConfiguration{unlabeled},
@@ -385,7 +378,6 @@ func TestHostnameChange(t *testing.T) {
 	if len(selected) != 2 {
 		t.Fatalf("hostname change selected %d configs, want changed and unlabeled", len(selected))
 	}
-
 }
 
 func TestHostnameCollisionOwnLabelOnly(t *testing.T) {
@@ -399,9 +391,9 @@ func TestHostnameCollisionOwnLabelOnly(t *testing.T) {
 		kubernetesHostnameLabel:          testHostname,
 		"node-role.kubernetes.io/worker": "",
 	}
-	local := testConfig("local", "ns", testLabelValue, hostnameSelector(testHostname))
-	other := testConfig("other", "ns", testOtherNode, hostnameSelector(testHostname))
-	unlabeled := testConfig("unlabeled", "ns", "", unlabeledSelector())
+	local := testConfig("local", testLabelValue, hostnameSelector(testHostname))
+	other := testConfig("other", testOtherNode, hostnameSelector(testHostname))
+	unlabeled := testConfig("unlabeled", "", unlabeledSelector())
 
 	primary := []frrk8sv1beta1.FRRConfiguration{local}
 	fallback := []frrk8sv1beta1.FRRConfiguration{unlabeled}
@@ -462,8 +454,8 @@ func TestListConfigsTwoCacheAndSecrets(t *testing.T) {
 		Name:   testNode,
 		Labels: testNodeLabels(),
 	}}
-	localLabeled := testConfig("local", "ns", testLabelValue, hostnameSelector(testHostname))
-	unlabeled := testConfig("unlabeled", "ns", "", unlabeledSelector())
+	localLabeled := testConfig("local", testLabelValue, hostnameSelector(testHostname))
+	unlabeled := testConfig("unlabeled", "", unlabeledSelector())
 	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "bgp-password", Namespace: "ns"}}
 
 	scheme := runtime.NewScheme()
@@ -511,7 +503,7 @@ func TestListConfigsTwoCacheAndSecrets(t *testing.T) {
 
 func TestListConfigsDisabledUsesSingleCache(t *testing.T) {
 	ctx := context.Background()
-	unlabeled := testConfig("unlabeled", "ns", "", unlabeledSelector())
+	unlabeled := testConfig("unlabeled", "", unlabeledSelector())
 	scheme := runtime.NewScheme()
 	if err := frrk8sv1beta1.AddToScheme(scheme); err != nil {
 		t.Fatal(err)

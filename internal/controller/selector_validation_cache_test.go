@@ -10,9 +10,9 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 )
 
-func cacheTestConfig(name string, uid types.UID, generation int64, selector metav1.LabelSelector) frrk8sv1beta1.FRRConfiguration {
+func cacheTestConfig(name string, uid types.UID, selector metav1.LabelSelector) frrk8sv1beta1.FRRConfiguration {
 	return frrk8sv1beta1.FRRConfiguration{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default", UID: uid, Generation: generation},
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default", UID: uid, Generation: 1},
 		Spec:       frrk8sv1beta1.FRRConfigurationSpec{NodeSelector: selector},
 	}
 }
@@ -37,8 +37,8 @@ func countingCache(calls *int) *selectorValidationCache {
 
 func TestSelectorValidationCacheReusesValidation(t *testing.T) {
 	configs := []frrk8sv1beta1.FRRConfiguration{
-		cacheTestConfig("a", types.UID("a-uid"), 1, validSelector("node-a")),
-		cacheTestConfig("b", types.UID("b-uid"), 1, validSelector("node-b")),
+		cacheTestConfig("a", types.UID("a-uid"), validSelector("node-a")),
+		cacheTestConfig("b", types.UID("b-uid"), validSelector("node-b")),
 	}
 	calls := 0
 	cache := countingCache(&calls)
@@ -59,7 +59,7 @@ func TestSelectorValidationCacheReusesValidation(t *testing.T) {
 
 func TestSelectorValidationCacheRevalidatesOnGenerationChange(t *testing.T) {
 	configs := []frrk8sv1beta1.FRRConfiguration{
-		cacheTestConfig("a", types.UID("a-uid"), 1, validSelector("node-a")),
+		cacheTestConfig("a", types.UID("a-uid"), validSelector("node-a")),
 	}
 	calls := 0
 	cache := countingCache(&calls)
@@ -87,7 +87,7 @@ func TestSelectorValidationCacheRevalidatesOnGenerationChange(t *testing.T) {
 
 func TestSelectorValidationCacheRevalidatesRecreatedConfig(t *testing.T) {
 	configs := []frrk8sv1beta1.FRRConfiguration{
-		cacheTestConfig("a", types.UID("first-uid"), 1, validSelector("node-a")),
+		cacheTestConfig("a", types.UID("first-uid"), validSelector("node-a")),
 	}
 	calls := 0
 	cache := countingCache(&calls)
@@ -110,8 +110,8 @@ func TestSelectorValidationCacheRevalidatesRecreatedConfig(t *testing.T) {
 
 func TestSelectorValidationCachePrunesDeletedConfigs(t *testing.T) {
 	configs := []frrk8sv1beta1.FRRConfiguration{
-		cacheTestConfig("a", types.UID("a-uid"), 1, validSelector("node-a")),
-		cacheTestConfig("b", types.UID("b-uid"), 1, validSelector("node-b")),
+		cacheTestConfig("a", types.UID("a-uid"), validSelector("node-a")),
+		cacheTestConfig("b", types.UID("b-uid"), validSelector("node-b")),
 	}
 	calls := 0
 	cache := countingCache(&calls)
@@ -141,8 +141,8 @@ func TestSelectorValidationCachePrunesDeletedConfigs(t *testing.T) {
 
 func TestSelectorValidationCacheRetainsEntriesOnValidationError(t *testing.T) {
 	configs := []frrk8sv1beta1.FRRConfiguration{
-		cacheTestConfig("valid", types.UID("valid-uid"), 1, validSelector("node-a")),
-		cacheTestConfig("invalid", types.UID("invalid-uid"), 1, invalidSelector()),
+		cacheTestConfig("valid", types.UID("valid-uid"), validSelector("node-a")),
+		cacheTestConfig("invalid", types.UID("invalid-uid"), invalidSelector()),
 	}
 	calls := 0
 	cache := countingCache(&calls)
@@ -167,7 +167,7 @@ func TestSelectorValidationCacheRetainsEntriesOnValidationError(t *testing.T) {
 
 func TestSelectorValidationCacheClear(t *testing.T) {
 	configs := []frrk8sv1beta1.FRRConfiguration{
-		cacheTestConfig("a", types.UID("a-uid"), 1, validSelector("node-a")),
+		cacheTestConfig("a", types.UID("a-uid"), validSelector("node-a")),
 	}
 	calls := 0
 	cache := countingCache(&calls)

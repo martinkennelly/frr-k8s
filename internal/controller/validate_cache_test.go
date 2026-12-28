@@ -5,6 +5,7 @@ package controller
 import (
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -397,10 +398,10 @@ func benchmarkValidateConfigs(b *testing.B, configsPerNode int, stream bool) {
 	for b.Loop() {
 		if stream {
 			fresh := a049CacheTestConfig(fmt.Sprintf("fresh-%d", i), fmt.Sprintf("uid-fresh-%d-%d", configsPerNode, i), 1)
-			list.Items = append(configs, fresh)
+			list.Items = slices.Concat(configs, []v1beta1.FRRConfiguration{fresh})
 			i++
 		} else {
-			list.Items = append(configs, candidate)
+			list.Items = slices.Concat(configs, []v1beta1.FRRConfiguration{candidate})
 		}
 		if err := Validate(list); err != nil {
 			b.Fatalf("validation failed: %v", err)

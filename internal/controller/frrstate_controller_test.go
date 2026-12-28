@@ -78,6 +78,8 @@ var _ = Describe("Frrk8s node status", func() {
 			fakeStatus.lastApplied = "foo"
 			fakeStatus.lastReloadResult = "baz"
 			fakeStatus.lastReloadRevision = "previous-input"
+			fakeConversionRes.result = ""
+			fakeConversionRes.revision = ""
 
 			updateChan <- NewStateEvent()
 			lastGeneration := ""
@@ -97,8 +99,10 @@ var _ = Describe("Frrk8s node status", func() {
 						"Name": Equal(testNodeName),
 					}),
 					"Status": gstruct.MatchFields(gstruct.IgnoreExtras, gstruct.Fields{
-						"RunningConfig":    Equal("foo"),
-						"LastReloadResult": Equal("baz"),
+						"RunningConfig":          Equal("foo"),
+						"LastReloadResult":       Equal("baz"),
+						"LastConversionRevision": Equal(""),
+						"LastReloadRevision":     Equal("previous-input"),
 					}),
 				}))
 
