@@ -20,20 +20,62 @@ type TransientError struct {
 
 func (e TransientError) Error() string { return e.Message }
 
+// Validate validates the existing configurations that apply to each node plus
+// the admission candidate. The last configuration of each list is the
+// admission candidate: an unpersisted candidate can share UID and generation
+// with a different candidate validated earlier (for example a denied UPDATE
+// retried with corrected content), so it must not use the per-generation
+// conversion cache.
 func Validate(resources ...client.ObjectList) error {
 	clusterResources := ClusterResources{
 		FRRConfigs: make([]v1beta1.FRRConfiguration, 0),
 	}
+	admissionCandidates := make([]int, 0)
 
 	for _, list := range resources {
 		if l, ok := list.(*v1beta1.FRRConfigurationList); ok {
-			clusterResources.FRRConfigs = append(clusterResources.FRRConfigs, l.DeepCopy().Items...)
+			clusterResources.FRRConfigs = append(clusterResources.FRRConfigs, l.Items...)
+			if len(l.Items) > 0 {
+				admissionCandidates = append(admissionCandidates, len(clusterResources.FRRConfigs)-1)
+			}
 		}
 	}
-	resetSecrets(clusterResources.FRRConfigs)
 
-	_, err := apiToFRR(clusterResources, []net.IPNet{})
+	// resetSecrets only mutates neighbors that reference a secret. When no
+	// configuration does, the informer objects can be validated read-only and
+	// the full deep copy is unnecessary.
+	cache := validationConversionCache
+	if hasSecretReferences(clusterResources.FRRConfigs) {
+		clusterResources.FRRConfigs = deepCopyConfigs(clusterResources.FRRConfigs)
+		resetSecrets(clusterResources.FRRConfigs)
+		// resetSecrets resolves passwords across configurations, so the
+		// per-generation conversion cache is not valid for this pass.
+		cache = nil
+	}
+
+	_, err := apiToFRRWithAdmissionCandidates(clusterResources, []net.IPNet{}, cache, admissionCandidates)
 	return err
+}
+
+func hasSecretReferences(cfgs []v1beta1.FRRConfiguration) bool {
+	for _, cfg := range cfgs {
+		for _, r := range cfg.Spec.BGP.Routers {
+			for _, n := range r.Neighbors {
+				if n.PasswordSecret.Name != "" {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func deepCopyConfigs(cfgs []v1beta1.FRRConfiguration) []v1beta1.FRRConfiguration {
+	out := make([]v1beta1.FRRConfiguration, len(cfgs))
+	for i := range cfgs {
+		cfgs[i].DeepCopyInto(&out[i])
+	}
+	return out
 }
 
 // Resets secret references for validation, where their values are unknown.

@@ -18,9 +18,13 @@ package controller
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"net"
+	"slices"
+	"strings"
 	"sync"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
@@ -32,11 +36,14 @@ import (
 	"k8s.io/apimachinery/pkg/util/validation/field"
 
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	"github.com/go-kit/log/level"
 	frrk8sv1beta1 "github.com/metallb/frr-k8s/api/v1beta1"
@@ -60,15 +67,42 @@ type FRRConfigurationReconciler struct {
 	Namespace          string
 	ReloadStatus       func()
 	conversionResult   string
+	conversionRevision string
 	conversionResMutex sync.Mutex
+	selectorCache      selectorValidationCache
 	AlwaysBlockCIDRS   []net.IPNet
 	DefaultLogLevel    logging.Level
+
+	// OVNScopedCacheEnabled turns on the default-off two-cache delivery
+	// prototype. FallbackCache must be set when it is enabled.
+	OVNScopedCacheEnabled bool
+	FallbackCache         cache.Cache
+	FallbackReader        client.Reader
+	NodeLabelKey          string
+	NodeLabelValue        string
+	primaryListOnce       sync.Once
+	fallbackListOnce      sync.Once
 }
 
-func (r *FRRConfigurationReconciler) ConversionResult() string {
+func (r *FRRConfigurationReconciler) ConversionStatus() (string, string) {
 	r.conversionResMutex.Lock()
 	defer r.conversionResMutex.Unlock()
-	return r.conversionResult
+	return r.conversionResult, r.conversionRevision
+}
+
+// Track the selected object revisions without hashing rendered passwords.
+func inputRevision(configs []frrk8sv1beta1.FRRConfiguration) string {
+	if !slices.ContainsFunc(configs, func(cfg frrk8sv1beta1.FRRConfiguration) bool {
+		return cfg.Labels["k8s.ovn.org/route-advertisements-aggregate"] == "true"
+	}) {
+		return ""
+	}
+	versions := make([]string, 0, len(configs))
+	for _, cfg := range configs {
+		versions = append(versions, fmt.Sprintf("%s/%s %s %d", cfg.Namespace, cfg.Name, cfg.UID, cfg.Generation))
+	}
+	slices.Sort(versions)
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(strings.Join(versions, "\n"))))
 }
 
 // +kubebuilder:rbac:groups=frrk8s.metallb.io,resources=frrconfigurations,verbs=get;list;watch;create;update;patch;delete
@@ -85,24 +119,31 @@ func (r *FRRConfigurationReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	defer level.Info(l).Log("controller", "FRRConfigurationReconciler", "end reconcile", req.String())
 	level.Debug(l).Log("controller", "FRRConfigurationReconciler", "log level controller", "debug")
 
-	lastConversionResult := r.conversionResult
+	lastConversionResult, lastRevision := r.ConversionStatus()
 	conversionResult := ConversionSuccess
+	var revision string
 
 	defer func() {
 		r.conversionResMutex.Lock()
 		r.conversionResult = conversionResult
+		r.conversionRevision = revision
 		r.conversionResMutex.Unlock()
-		if conversionResult != lastConversionResult {
+		if conversionResult != lastConversionResult || revision != lastRevision {
 			r.ReloadStatus()
 		}
 	}()
 
 	updates.Inc()
+	reconcileStart := time.Now()
+	defer func() {
+		frrConfigReconcileDuration.Observe(time.Since(reconcileStart).Seconds())
+	}()
 
 	configs := frrk8sv1beta1.FRRConfigurationList{}
 	// The cached objects are treated as immutable. configsForNode returns deep
 	// copies of the small matching subset before it reaches conversion code.
-	err := r.List(ctx, &configs, client.UnsafeDisableDeepCopy)
+	var err error
+	configs.Items, err = r.listConfigs(ctx)
 	if err != nil {
 		conversionResult = fmt.Sprintf("failed: %v", err)
 		return ctrl.Result{}, err
@@ -123,6 +164,7 @@ func (r *FRRConfigurationReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	level.Debug(l).Log("controller", "FRRConfigurationReconciler", "log level FRR", logLevel)
 
 	if len(configs.Items) == 0 {
+		r.selectorCache.clear()
 		err := r.applyEmptyConfig(logLevel)
 		if err != nil {
 			updateErrors.Inc()
@@ -139,7 +181,7 @@ func (r *FRRConfigurationReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		return ctrl.Result{}, err
 	}
 
-	cfgs, err := configsForNode(configs.Items, thisNode.Labels)
+	cfgs, err := configsForNodeWithCache(configs.Items, thisNode.Labels, &r.selectorCache)
 	if err != nil {
 		updateErrors.Inc()
 		configStale.Set(1)
@@ -147,6 +189,7 @@ func (r *FRRConfigurationReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		return ctrl.Result{}, err
 	}
 
+	revision = inputRevision(cfgs)
 	secrets, err := r.getSecrets(ctx)
 	if err != nil {
 		conversionResult = fmt.Sprintf("failed: %v", err)
@@ -173,6 +216,7 @@ func (r *FRRConfigurationReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	level.Debug(l).Log("controller", "FRRConfigurationReconciler", "frr config", frrDump)
 
 	config.Loglevel = frr.LevelFrom(logLevel)
+	config.InputRevision = revision
 	if err := r.FRRHandler.ApplyConfig(config); err != nil {
 		updateErrors.Inc()
 		configStale.Set(1)
@@ -212,10 +256,101 @@ func (r *FRRConfigurationReconciler) applyEmptyConfig(logLevel logging.Level) er
 // configsForNode filters the given FRRConfigurations such that only the ones matching the given labels are returned.
 // This also validates that the configuration objects have a valid nodeSelector.
 func configsForNode(cfgs []frrk8sv1beta1.FRRConfiguration, nodeLabels map[string]string) ([]frrk8sv1beta1.FRRConfiguration, error) {
+	return configsForNodeWithCache(cfgs, nodeLabels, nil)
+}
+
+// selectorValidationKey identifies one incarnation of a configuration. The
+// UID distinguishes delete/recreate cycles that reuse a namespace/name.
+type selectorValidationKey struct {
+	namespace string
+	name      string
+	uid       types.UID
+}
+
+type selectorValidationEntry struct {
+	generation int64
+	epoch      uint64
+	err        error
+}
+
+// selectorValidationCache memoizes nodeSelector validation. Validation only
+// depends on spec.nodeSelector, and the API server bumps Generation whenever
+// the spec changes, so (UID, Generation) is a complete cache key. Matching is
+// still evaluated for every configuration on every reconcile.
+type selectorValidationCache struct {
+	mu      sync.Mutex
+	epoch   uint64
+	entries map[selectorValidationKey]selectorValidationEntry
+	// validateFn is overridable in tests to count validation calls.
+	validateFn func(*metav1.LabelSelector) error
+}
+
+func (c *selectorValidationCache) validate(cfg *frrk8sv1beta1.FRRConfiguration) error {
+	key := selectorValidationKey{namespace: cfg.Namespace, name: cfg.Name, uid: cfg.UID}
+	if entry, ok := c.entries[key]; ok && entry.generation == cfg.Generation {
+		entry.epoch = c.epoch
+		c.entries[key] = entry
+		return entry.err
+	}
+
+	validate := c.validateFn
+	if validate == nil {
+		validate = validateNodeSelector
+	}
+	err := validate(&cfg.Spec.NodeSelector)
+	c.entries[key] = selectorValidationEntry{generation: cfg.Generation, epoch: c.epoch, err: err}
+	return err
+}
+
+func (c *selectorValidationCache) clear() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	clear(c.entries)
+}
+
+// configsForNodeWithCache is configsForNode with validation memoized across
+// reconciles. A nil cache preserves the original validate-every-time behavior.
+func configsForNodeWithCache(cfgs []frrk8sv1beta1.FRRConfiguration, nodeLabels map[string]string, cache *selectorValidationCache) ([]frrk8sv1beta1.FRRConfiguration, error) {
+	if cache == nil {
+		return filterConfigsForNode(cfgs, nodeLabels, nil)
+	}
+
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	if cache.entries == nil {
+		cache.entries = make(map[selectorValidationKey]selectorValidationEntry, len(cfgs))
+	}
+	cache.epoch++
+
+	valid, err := filterConfigsForNode(cfgs, nodeLabels, cache.validate)
+	if err != nil {
+		// Keep the previous entries: an invalid configuration must not force
+		// revalidation of every unchanged configuration on the next retry.
+		return nil, err
+	}
+	// A successful pass touches every live entry, so entries can only be
+	// stale when the cache holds more keys than the current list.
+	if len(cache.entries) > len(cfgs) {
+		for key, entry := range cache.entries {
+			if entry.epoch != cache.epoch {
+				delete(cache.entries, key)
+			}
+		}
+	}
+	return valid, nil
+}
+
+func filterConfigsForNode(cfgs []frrk8sv1beta1.FRRConfiguration, nodeLabels map[string]string, validate func(*frrk8sv1beta1.FRRConfiguration) error) ([]frrk8sv1beta1.FRRConfiguration, error) {
 	valid := []frrk8sv1beta1.FRRConfiguration{}
 	for i := range cfgs {
 		cfg := &cfgs[i]
-		if err := validateNodeSelector(&cfg.Spec.NodeSelector); err != nil {
+		var err error
+		if validate != nil {
+			err = validate(cfg)
+		} else {
+			err = validateNodeSelector(&cfg.Spec.NodeSelector)
+		}
+		if err != nil {
 			return nil, fmt.Errorf("could not parse nodeSelector for FRRConfiguration %s/%s, err: %w", cfg.Namespace, cfg.Name, err)
 		}
 		matches, err := nodeSelectorMatches(&cfg.Spec.NodeSelector, nodeLabels)
@@ -265,20 +400,62 @@ func (r *FRRConfigurationReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		},
 	}
 
-	return ctrl.NewControllerManagedBy(mgr).
+	controllerBuilder := ctrl.NewControllerManagedBy(mgr).
 		Watches(&frrk8sv1beta1.FRRConfiguration{},
 			// The controller is level driven, so we squash all the frrconfiguration changes to a single key.
 			// By doing this, the controller will throttle when there are a large amount of configurations generated
 			// at the same time.
 			handler.EnqueueRequestsFromMapFunc(reconcileRequestForFRRConfiguration),
+			builder.WithPredicates(frrConfigWatchPredicate("primary")),
 		).
 		For(&corev1.Node{}).
 		// Secret changes rebuild the same full configuration. Sharing the key
 		// coalesces bursts (including relists) instead of reconciling once per Secret.
 		Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(reconcileRequestForFRRConfiguration)).
 		Watches(&frrk8sv1beta1.FRRK8sConfiguration{}, &handler.EnqueueRequestForObject{}).
-		WithEventFilter(p).
-		Complete(r)
+		WithEventFilter(p)
+
+	if r.OVNScopedCacheEnabled {
+		if r.FallbackCache == nil {
+			return fmt.Errorf("OVN-scoped FRRConfiguration cache is enabled without a fallback cache")
+		}
+		controllerBuilder = controllerBuilder.WatchesRawSource(source.Kind(r.FallbackCache,
+			&frrk8sv1beta1.FRRConfiguration{},
+			handler.TypedEnqueueRequestsFromMapFunc(func(ctx context.Context, cfg *frrk8sv1beta1.FRRConfiguration) []reconcile.Request {
+				return reconcileRequestForFRRConfiguration(ctx, cfg)
+			}),
+			frrConfigWatchTypedPredicate[*frrk8sv1beta1.FRRConfiguration]("fallback")))
+	}
+
+	return controllerBuilder.Complete(r)
+}
+
+// frrConfigWatchPredicate counts watch events by cache source without
+// filtering them. WatchesRawSource ignores the controller-wide event filter,
+// so the fallback source receives its predicate directly.
+func frrConfigWatchPredicate(source string) predicate.Predicate {
+	return frrConfigWatchTypedPredicate[client.Object](source)
+}
+
+func frrConfigWatchTypedPredicate[T client.Object](source string) predicate.TypedPredicate[T] {
+	return predicate.TypedFuncs[T]{
+		CreateFunc: func(e event.TypedCreateEvent[T]) bool {
+			frrConfigWatchEvents.WithLabelValues(source, "create").Inc()
+			return true
+		},
+		UpdateFunc: func(e event.TypedUpdateEvent[T]) bool {
+			frrConfigWatchEvents.WithLabelValues(source, "update").Inc()
+			return true
+		},
+		DeleteFunc: func(e event.TypedDeleteEvent[T]) bool {
+			frrConfigWatchEvents.WithLabelValues(source, "delete").Inc()
+			return true
+		},
+		GenericFunc: func(e event.TypedGenericEvent[T]) bool {
+			frrConfigWatchEvents.WithLabelValues(source, "generic").Inc()
+			return true
+		},
+	}
 }
 
 // reconcileRequestForFRRConfiguration maps configuration and Secret events to one

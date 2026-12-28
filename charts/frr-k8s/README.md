@@ -82,6 +82,7 @@ Kubernetes: `>= 1.19.0-0`
 | frrk8s.webhookPort | int | `19443` | Port for the webhook server. |
 | fullnameOverride | string | `""` | String to override the default fully qualified app name. |
 | nameOverride | string | `""` | String to override the default chart name. |
+| namespaceOverride | string | `""` | Namespace for namespaced objects. Empty uses the release namespace. The override namespace must already exist. |
 | prometheus.namespace | string | `""` | The namespace where Prometheus is deployed. Required when ".Values.prometheus.rbacPrometheus == true" and "prometheus.serviceMonitor.enabled=true". |
 | prometheus.rbacPrometheus | bool | `false` | Give Prometheus permission to scrape metallb's namespace. |
 | prometheus.scrapeAnnotations | bool | `false` | Add Prometheus metric auto-collection annotations to the metrics Service. |
@@ -94,11 +95,16 @@ Kubernetes: `>= 1.19.0-0`
 | prometheus.serviceMonitor.jobLabel | string | `"app.kubernetes.io/name"` | Job label for scrape target. |
 | prometheus.serviceMonitor.metricRelabelings | list | `[]` | Metric relabel configs to apply to samples before ingestion. |
 | prometheus.serviceMonitor.relabelings | list | `[]` | Relabel configs to apply to samples before ingestion. |
-| prometheus.serviceMonitor.tlsConfig.insecureSkipVerify | bool | `true` | Disables SSL certificate verification |
+| prometheus.serviceMonitor.tlsConfig.insecureSkipVerify | bool | `true` | Disables the verification of the certificate of the metrics endpoints in the ServiceMonitor created by this chart. This is needed with the auto-generated self-signed certificate, which cannot be verified. When a certificate is provided via `tls.metricsTLSSecret`, it is not verified either unless this is set to `false`. Prometheus then checks the certificate against its default trust store and the address it scrapes, which is the address of the node: set `ca` (or `caFile`) and `serverName` in `prometheus.serviceMonitor.tlsConfig` if the certificate needs a different CA or name. |
 | rbac.create | bool | `true` | Specifies whether to install and use RBAC rules. |
+| statusCleaner.affinity | object | `nil` | Affinity for statuscleaner pod assignment. When null, inherits frrk8s.affinity. |
+| statusCleaner.nodeSelector | object | `{}` | Node selector for statuscleaner pod assignment. |
+| statusCleaner.resources | object | `nil` | Resource requests and limits for the statuscleaner container. When null, inherits frrk8s.resources. |
+| statusCleaner.tolerateMaster | bool | `nil` | Tolerate master nodes for statuscleaner pod scheduling. When null, inherits frrk8s.tolerateMaster. |
+| statusCleaner.tolerations | list | `nil` | Tolerations for statuscleaner pod assignment. When null, inherits frrk8s.tolerations. |
 | tls.cipherSuites | string | `""` | Comma-separated list of TLS cipher suites. If empty, uses Go defaults. Only applies to TLS 1.2. |
 | tls.curvePreferences | string | `""` | Comma-separated list of numeric CurveID values (e.g. 29,4588). See https://pkg.go.dev/crypto/tls#CurveID. If empty, uses Go defaults. |
-| tls.metricsTLSSecret | string | `""` | The name of the secret to be mounted in the pods to provide TLS certificates for metrics endpoints. If not present, a self-signed certificate is auto-generated. |
+| tls.metricsTLSSecret | string | `""` | The name of the secret to be mounted in the pods to provide TLS certificates for metrics endpoints. If empty, a self-signed certificate is auto-generated, which is meant for development and testing only. Setting a secret does not make Prometheus verify its certificate: for the ServiceMonitor created by this chart that is configured separately in `prometheus.serviceMonitor.tlsConfig`, which skips the verification by default. |
 | tls.minVersion | string | `""` | Minimum TLS version (VersionTLS12 or VersionTLS13). Defaults to VersionTLS13. |
 
 ----------------------------------------------
