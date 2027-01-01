@@ -182,7 +182,16 @@ spec:
         # Copies the reloader to the shared volume between the speaker and reloader.
         - name: cp-reloader
           image: {{ .Values.frrk8s.image.repository }}:{{ .Values.frrk8s.image.tag | default .Chart.AppVersion }}
-          command: ["/bin/sh", "-c", "cp -f /frr-reloader.sh /etc/frr_reloader/"]
+          {{- if .Values.frrk8s.image.pullPolicy }}
+          imagePullPolicy: {{ .Values.frrk8s.image.pullPolicy }}
+          {{- end }}
+          command:
+            - /bin/sh
+            - -ec
+            - >-
+              mkdir -p /etc/frr_reloader/vtysh-bin &&
+              cp -f /frr-reloader.sh /usr/lib/frr/frr-coalesce.py /etc/frr_reloader/ &&
+              cp -f /usr/lib/frr/vtysh-bin/vtysh /etc/frr_reloader/vtysh-bin/vtysh
           volumeMounts:
             - name: reloader
               mountPath: /etc/frr_reloader
@@ -358,6 +367,11 @@ spec:
         imagePullPolicy: {{ .Values.frrk8s.frr.image.pullPolicy }}
         {{- end }}
         command: ["/etc/frr_reloader/frr-reloader.sh"]
+        env:
+          - name: VTYSH_BINDIR
+            value: /etc/frr_reloader/vtysh-bin
+          - name: FRR_COALESCER
+            value: /etc/frr_reloader/frr-coalesce.py
         volumeMounts:
           - name: frr-sockets
             mountPath: /var/run/frr
