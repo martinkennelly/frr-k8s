@@ -163,7 +163,7 @@ func TestOutgoingPrefixSequenceStable(t *testing.T) {
 				Outgoing: AllowedOut{PrefixesV4: prefixes},
 			}},
 		}}}
-		rendered, err := templateConfig(config)
+		rendered, err := RenderConfig(config)
 		if err != nil {
 			t.Fatalf("failed to render config: %v", err)
 		}

@@ -61,48 +61,6 @@ type RouterConfig struct {
 	EVPN         *EVPNConfig
 }
 
-// HasIPv4 reports whether the router has any IPv4 unicast configuration that
-// can use routes imported from another VRF.
-func (r *RouterConfig) HasIPv4() bool {
-	// EVPN and user-provided extra config may use either family in ways the
-	// structured fields do not describe, so keep the historical behavior.
-	if r.EVPN != nil {
-		return true
-	}
-	if len(r.IPV4Prefixes) > 0 {
-		return true
-	}
-	for _, n := range r.Neighbors {
-		if n.IPFamily != ipfamily.IPv4 && n.IPFamily != ipfamily.DualStack {
-			continue
-		}
-		if len(n.AddressFamilies) == 0 || slices.Contains(n.AddressFamilies, string(v1beta1.AddressFamilyUnicast)) {
-			return true
-		}
-	}
-	return false
-}
-
-// HasIPv6 reports whether the router has any IPv6 unicast configuration that
-// can use routes imported from another VRF.
-func (r *RouterConfig) HasIPv6() bool {
-	if r.EVPN != nil {
-		return true
-	}
-	if len(r.IPV6Prefixes) > 0 {
-		return true
-	}
-	for _, n := range r.Neighbors {
-		if n.IPFamily != ipfamily.IPv6 && n.IPFamily != ipfamily.DualStack {
-			continue
-		}
-		if len(n.AddressFamilies) == 0 || slices.Contains(n.AddressFamilies, string(v1beta1.AddressFamilyUnicast)) {
-			return true
-		}
-	}
-	return false
-}
-
 type BFDProfile struct {
 	Name             string
 	ReceiveInterval  *uint32
@@ -306,9 +264,8 @@ type L3VNI struct {
 	AdvertisePrefixes []string
 }
 
-// templateConfig uses the template library to template
-// 'globalConfigTemplate' using 'data'.
-func templateConfig(data interface{}) (string, error) {
+// RenderConfig renders the FRR configuration for config.
+func RenderConfig(config *Config) (string, error) {
 	counterMap := map[string]int{}
 	prefixSequences := map[string]map[int]struct{}{}
 	t, err := template.New("frr.tmpl").Funcs(
@@ -423,7 +380,7 @@ func templateConfig(data interface{}) (string, error) {
 	}
 
 	var b bytes.Buffer
-	err = t.Execute(&b, data)
+	err = t.Execute(&b, config)
 	return b.String(), err
 }
 
@@ -480,7 +437,7 @@ func generateAndReloadConfigFile(config *Config) error {
 		configFileName = filename
 	}
 
-	configString, err := templateConfig(config)
+	configString, err := RenderConfig(config)
 	if err != nil {
 		level.Error(l).Log("op", "reload", "error", err, "cause", "template", "config", config)
 		return err

@@ -4210,3 +4210,43 @@ func TestPrefixesWithAsPathPrependToFRR_DualStackFilter(t *testing.T) {
 		t.Fatalf("expected no error during IPv4 dual-stack pass, got: %v", err)
 	}
 }
+
+func TestUnrestrictedVRFImportFamilies(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		prefixes []string
+	}{
+		{name: "no local prefixes"},
+		{name: "IPv4 local prefix", prefixes: []string{"192.0.2.0/24"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			config, err := apiToFRR(ClusterResources{
+				FRRConfigs: []v1beta1.FRRConfiguration{{
+					Spec: v1beta1.FRRConfigurationSpec{
+						BGP: v1beta1.BGPConfig{Routers: []v1beta1.Router{
+							{ASN: 65000, VRF: "red", Prefixes: []string{"2001:db8::/64"}},
+							{ASN: 65000, VRF: "blue", Prefixes: test.prefixes, Imports: []v1beta1.Import{{VRF: "red"}}},
+						}},
+					},
+				}},
+			}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rendered, err := frr.RenderConfig(config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, blue, found := strings.Cut(rendered, "router bgp 65000 vrf blue\n")
+			if !found {
+				t.Fatalf("missing blue router in:\n%s", rendered)
+			}
+			blue, _, _ = strings.Cut(blue, "\nrouter bgp ")
+			for _, family := range []string{"ipv4", "ipv6"} {
+				if !strings.Contains(blue, "  address-family "+family+" unicast\n    import vrf red\n") {
+					t.Errorf("missing %s import in blue router:\n%s", family, blue)
+				}
+			}
+		})
+	}
+}

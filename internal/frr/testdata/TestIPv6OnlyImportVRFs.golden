@@ -35,6 +35,9 @@ router bgp 65000
   no bgp default ipv4-unicast
   bgp graceful-restart preserve-fw-state
 
+  address-family ipv4 unicast
+    import vrf red
+  exit-address-family
   address-family ipv6 unicast
     import vrf red
   exit-address-family
