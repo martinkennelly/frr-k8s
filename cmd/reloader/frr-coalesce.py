@@ -59,16 +59,18 @@ def parse(lines):
 def coalesce(nodes):
     merged = []
     for node in nodes:
-        node.children = coalesce(node.children)
         if (
             merged
             and node.context
             and merged[-1].context
             and merged[-1].text == node.text
         ):
-            merged[-1].children = coalesce(merged[-1].children + node.children)
+            merged[-1].children.extend(node.children)
         else:
             merged.append(node)
+    for node in merged:
+        if node.children:
+            node.children = coalesce(node.children)
     return merged
 
 
