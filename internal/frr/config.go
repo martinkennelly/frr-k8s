@@ -459,9 +459,12 @@ func generateAndReloadConfigFile(config *Config) error {
 	return nil
 }
 
-// debouncer takes a function that processes a Config and a channel where update
-// requests are sent. It waits for a quiet period before processing the latest
-// config so a stream of updates does not trigger reloads of stale snapshots.
+// Limit a pending burst to four quiet intervals so sustained churn still
+// applies withdrawals. The failure retry interval governs failed dispatches.
+const maxDebounceIntervals = 4
+
+// debouncer processes the latest pending config after a quiet period or once
+// the burst reaches its maximum age, whichever comes first.
 func debouncer(ctx context.Context, body func(config *Config) error,
 	reload <-chan reloadEvent,
 	reloadInterval time.Duration,
@@ -469,51 +472,60 @@ func debouncer(ctx context.Context, body func(config *Config) error,
 	l := logging.GetLogger()
 	go func() {
 		var config *Config
+		var deadline, burstLimit time.Time
+		var retrying bool
 		var timeOut <-chan time.Time
-		var timer *time.Timer
-		resetTimer := func(d time.Duration) {
-			if timer == nil {
-				timer = time.NewTimer(d)
-			} else {
-				if !timer.Stop() {
-					select {
-					case <-timer.C:
-					default:
-					}
-				}
-				timer.Reset(d)
-			}
-			timeOut = timer.C
-		}
+		timer := time.NewTimer(time.Hour)
+		timer.Stop()
+		defer timer.Stop()
+
 		for {
+			// Check the deadline even if the update channel is always ready.
+			if !deadline.IsZero() && !time.Now().Before(deadline) {
+				timer.Stop()
+				timeOut = nil
+				deadline, burstLimit = time.Time{}, time.Time{}
+				retrying = body(config) != nil
+				if retrying {
+					deadline = time.Now().Add(failureRetryInterval)
+					timer.Reset(time.Until(deadline))
+					timeOut = timer.C
+				}
+			}
+
 			select {
 			case newCfg, ok := <-reload:
-				if !ok { // the channel was closed
+				if !ok {
 					return
 				}
 				if newCfg.useOld && config == nil {
 					level.Debug(l).Log("op", "reload", "action", "ignore config", "reason", "nil config")
-					continue // just ignore the event
+					continue
 				}
 				if !newCfg.useOld && reflect.DeepEqual(newCfg.config, config) {
 					level.Debug(l).Log("op", "reload", "action", "ignore config", "reason", "same config")
-					continue // config hasn't changed
+					continue
 				}
 				if !newCfg.useOld {
 					config = newCfg.config
 				}
-				resetTimer(reloadInterval)
-			case <-timeOut:
-				err := body(config)
-				if err != nil {
-					resetTimer(failureRetryInterval)
+				// New snapshots replace the input without moving a retry.
+				if retrying {
 					continue
 				}
-				timeOut = nil
-			case <-ctx.Done():
-				if timer != nil {
-					timer.Stop()
+				now := time.Now()
+				if burstLimit.IsZero() {
+					burstLimit = now.Add(maxDebounceIntervals * reloadInterval)
 				}
+				deadline = now.Add(reloadInterval)
+				if burstLimit.Before(deadline) {
+					deadline = burstLimit
+				}
+				timer.Reset(time.Until(deadline))
+				timeOut = timer.C
+			case <-timeOut:
+				// Recheck the deadline at the top of the loop.
+			case <-ctx.Done():
 				return
 			}
 		}

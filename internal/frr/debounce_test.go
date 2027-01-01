@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -177,5 +178,83 @@ func TestDebounceSameConfig(t *testing.T) {
 	if len(result) != 0 {
 		updated := <-result
 		t.Fatalf("received extra updates: %d %s", len(result), updated.Hostname)
+	}
+}
+
+func TestDebounceBoundsSustainedUpdates(t *testing.T) {
+	const quiet = time.Second
+	const retry = 2 * quiet
+	for _, failFirst := range []bool{false, true} {
+		t.Run(fmt.Sprintf("failFirst=%t", failFirst), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				reload := make(chan reloadEvent)
+				defer close(reload)
+				result := make(chan string, 16)
+				calls := 0
+				debouncer(t.Context(), func(config *Config) error {
+					result <- config.InputRevision
+					calls++
+					if failFirst && calls == 1 {
+						return fmt.Errorf("reload failed")
+					}
+					return nil
+				}, reload, quiet, retry)
+
+				send := func(revision int) {
+					reload <- reloadEvent{config: &Config{InputRevision: fmt.Sprint(revision)}}
+					synctest.Wait()
+				}
+				expect := func(revision int) {
+					t.Helper()
+					synctest.Wait()
+					select {
+					case received := <-result:
+						if received != fmt.Sprint(revision) {
+							t.Fatalf("dispatched revision %s, want %d", received, revision)
+						}
+					default:
+						t.Fatalf("revision %d was not dispatched", revision)
+					}
+				}
+				expectNone := func() {
+					t.Helper()
+					synctest.Wait()
+					select {
+					case received := <-result:
+						t.Fatalf("unexpected dispatch of revision %s", received)
+					default:
+					}
+				}
+
+				// Send at half-intervals up to the cap, and check before
+				// sending the update that lands exactly on the deadline.
+				for revision := range 8 {
+					send(revision)
+					expectNone()
+					time.Sleep(quiet / 2)
+				}
+				expect(7)
+
+				last := 9
+				if failFirst {
+					for revision := 8; revision < 12; revision++ {
+						send(revision)
+						expectNone()
+						time.Sleep(quiet / 2)
+					}
+					expect(11)
+					last = 13
+				}
+				send(last - 1)
+				time.Sleep(quiet / 2)
+				send(last)
+				time.Sleep(quiet / 2)
+				expectNone()
+				time.Sleep(quiet / 2)
+				expect(last)
+				time.Sleep(2 * quiet)
+				expectNone()
+			})
+		})
 	}
 }
