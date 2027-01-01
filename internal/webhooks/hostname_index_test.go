@@ -675,10 +675,10 @@ func TestHostnameIndexPathSelection(t *testing.T) {
 
 	hostnameIndexer = nil
 	if _, err := validateConfig(config); err != nil {
-		t.Fatalf("default-off validation failed: %v", err)
+		t.Fatalf("full-list validation failed: %v", err)
 	}
 	if !fullCalled || indexedCalled {
-		t.Fatalf("default-off must use the full list: full=%t indexed=%t", fullCalled, indexedCalled)
+		t.Fatalf("disabled index must use the full list: full=%t indexed=%t", fullCalled, indexedCalled)
 	}
 
 	hostnameIndexer = toolscache.NewIndexer(toolscache.MetaNamespaceKeyFunc, toolscache.Indexers{})

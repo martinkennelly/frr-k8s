@@ -3,7 +3,10 @@
 package main
 
 import (
+	"bytes"
+	"flag"
 	"reflect"
+	"strings"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
@@ -99,5 +102,36 @@ func TestStripFRRNodeStateStatusIgnoresOtherTypes(t *testing.T) {
 	}
 	if transformed != obj {
 		t.Fatalf("stripFRRNodeStateStatus() replaced an unrelated object")
+	}
+}
+
+func TestWebhookHostnameIndexFlag(t *testing.T) {
+	const name = "enable-webhook-hostname-index"
+	for _, test := range []struct {
+		name string
+		args []string
+		want bool
+	}{
+		{name: "omitted", want: true},
+		{name: "explicit true", args: []string{"--" + name + "=true"}, want: true},
+		{name: "explicit false", args: []string{"--" + name + "=false"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var help bytes.Buffer
+			flags := flag.NewFlagSet("statuscleaner", flag.ContinueOnError)
+			flags.SetOutput(&help)
+			params := params{}
+			bindWebhookHostnameIndexFlag(flags, &params.enableWebhookHostnameIndex)
+			if err := flags.Parse(test.args); err != nil {
+				t.Fatal(err)
+			}
+			if got := params.enableWebhookHostnameIndex; got != test.want {
+				t.Fatalf("hostname-index reader = %t, want %t", got, test.want)
+			}
+			flags.PrintDefaults()
+			if !strings.Contains(help.String(), "enabled by default") || flags.Lookup(name).DefValue != "true" {
+				t.Fatalf("expected help to describe the enabled default:\n%s", &help)
+			}
+		})
 	}
 }
