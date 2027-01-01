@@ -81,6 +81,9 @@ func testSetup(t *testing.T) {
 	os.Setenv("FRR_CONFIG_FILE", configFile)
 	_ = os.Remove(configFile) // removing leftovers from previous runs
 	osHostname = testOsHostname
+	netInterfaceAddrs = func() ([]net.Addr, error) {
+		return []net.Addr{&net.IPNet{IP: net.ParseIP("192.168.1.100"), Mask: net.CIDRMask(24, 32)}}, nil
+	}
 }
 
 func testNewFRR(t *testing.T, ctx context.Context) *FRR {
@@ -146,6 +149,41 @@ func TestSingleSession(t *testing.T) {
 	}
 
 	testCheckConfigFile(t)
+}
+
+func TestOutgoingPrefixSequenceStable(t *testing.T) {
+	sequences := func(prefixes ...string) map[string]string {
+		t.Helper()
+		config := &Config{Routers: []*RouterConfig{{
+			MyASN: 65000,
+			Neighbors: []*NeighborConfig{{
+				IPFamily: ipfamily.IPv4,
+				ASN:      "65001",
+				Addr:     "192.168.1.2",
+				Outgoing: AllowedOut{PrefixesV4: prefixes},
+			}},
+		}}}
+		rendered, err := templateConfig(config)
+		if err != nil {
+			t.Fatalf("failed to render config: %v", err)
+		}
+		result := map[string]string{}
+		for _, line := range strings.Split(rendered, "\n") {
+			fields := strings.Fields(line)
+			if len(fields) == 7 && fields[0] == "ip" && fields[1] == "prefix-list" && fields[3] == "seq" {
+				result[fields[6]] = fields[4]
+			}
+		}
+		return result
+	}
+
+	before := sequences("10.0.0.0/24", "10.0.2.0/24")
+	after := sequences("10.0.0.0/24", "10.0.1.0/24", "10.0.2.0/24")
+	for _, prefix := range []string{"10.0.0.0/24", "10.0.2.0/24"} {
+		if before[prefix] != after[prefix] {
+			t.Errorf("sequence for %s changed from %s to %s", prefix, before[prefix], after[prefix])
+		}
+	}
 }
 
 func TestSingleSessionWithNextHopV4(t *testing.T) {
@@ -1170,6 +1208,255 @@ func TestMultipleRoutersImportVRFs(t *testing.T) {
 				IPV4Prefixes: []string{"192.171.1.0/24"},
 				IPV6Prefixes: []string{"2001:db9:abcd::/48"},
 				ImportVRFs:   []string{"default"},
+			},
+		},
+		Loglevel: LevelFrom(logging.LevelInfo),
+	}
+
+	err := frr.ApplyConfig(&config)
+	if err != nil {
+		t.Fatalf("Failed to apply config: %s", err)
+	}
+
+	testCheckConfigFile(t)
+}
+
+func TestIPv4OnlyImportVRFs(t *testing.T) {
+	testSetup(t)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	frr := testNewFRR(t, ctx)
+
+	config := Config{
+		Routers: []*RouterConfig{
+			{
+				MyASN: 65000,
+				Neighbors: []*NeighborConfig{
+					{
+						IPFamily:     ipfamily.IPv4,
+						ASN:          "65001",
+						Addr:         "192.168.1.2",
+						EBGPMultiHop: true,
+					},
+				},
+				IPV4Prefixes: []string{"192.169.1.0/24"},
+				ImportVRFs:   []string{"red"},
+			},
+			{
+				MyASN:        65000,
+				VRF:          "red",
+				IPV4Prefixes: []string{"192.171.1.0/24"},
+			},
+			{
+				MyASN:        65000,
+				VRF:          "blue",
+				IPV4Prefixes: []string{"192.171.2.0/24"},
+				ImportVRFs:   []string{"default"},
+			},
+		},
+		Loglevel: LevelFrom(logging.LevelInfo),
+	}
+
+	err := frr.ApplyConfig(&config)
+	if err != nil {
+		t.Fatalf("Failed to apply config: %s", err)
+	}
+
+	testCheckConfigFile(t)
+}
+
+func TestIPv6OnlyImportVRFs(t *testing.T) {
+	testSetup(t)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	frr := testNewFRR(t, ctx)
+
+	config := Config{
+		Routers: []*RouterConfig{
+			{
+				MyASN: 65000,
+				Neighbors: []*NeighborConfig{
+					{
+						IPFamily:     ipfamily.IPv6,
+						ASN:          "65001",
+						Addr:         "2001:db8::1",
+						EBGPMultiHop: true,
+					},
+				},
+				IPV6Prefixes: []string{"2001:db8:abcd::/48"},
+				ImportVRFs:   []string{"red"},
+			},
+			{
+				MyASN:        65000,
+				VRF:          "red",
+				IPV6Prefixes: []string{"2001:db8:1::/48"},
+			},
+		},
+		Loglevel: LevelFrom(logging.LevelInfo),
+	}
+
+	err := frr.ApplyConfig(&config)
+	if err != nil {
+		t.Fatalf("Failed to apply config: %s", err)
+	}
+
+	testCheckConfigFile(t)
+}
+
+func TestImportVRFsWithIPv6NeighborOnly(t *testing.T) {
+	testSetup(t)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	frr := testNewFRR(t, ctx)
+
+	config := Config{
+		Routers: []*RouterConfig{
+			{
+				MyASN: 65000,
+				Neighbors: []*NeighborConfig{
+					{
+						IPFamily:     ipfamily.IPv6,
+						ASN:          "65001",
+						Addr:         "2001:db8::1",
+						EBGPMultiHop: true,
+					},
+				},
+				ImportVRFs: []string{"red"},
+			},
+			{
+				MyASN:        65000,
+				VRF:          "red",
+				IPV6Prefixes: []string{"2001:db8:1::/48"},
+			},
+		},
+		Loglevel: LevelFrom(logging.LevelInfo),
+	}
+
+	err := frr.ApplyConfig(&config)
+	if err != nil {
+		t.Fatalf("Failed to apply config: %s", err)
+	}
+
+	testCheckConfigFile(t)
+}
+
+func TestImportVRFsWithEVPNFallback(t *testing.T) {
+	testSetup(t)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	frr := testNewFRR(t, ctx)
+
+	config := Config{
+		Routers: []*RouterConfig{
+			{
+				MyASN: 65000,
+				Neighbors: []*NeighborConfig{
+					{
+						IPFamily:     ipfamily.IPv4,
+						ASN:          "65001",
+						Addr:         "192.168.1.2",
+						EBGPMultiHop: true,
+					},
+				},
+				IPV4Prefixes: []string{"192.169.1.0/24"},
+				ImportVRFs:   []string{"red"},
+				EVPN: &EVPNConfig{
+					AdvertiseVNIs: ptr.To("All"),
+				},
+			},
+			{
+				MyASN:        65000,
+				VRF:          "red",
+				IPV4Prefixes: []string{"192.171.1.0/24"},
+			},
+		},
+		Loglevel: LevelFrom(logging.LevelInfo),
+	}
+
+	err := frr.ApplyConfig(&config)
+	if err != nil {
+		t.Fatalf("Failed to apply config: %s", err)
+	}
+
+	testCheckConfigFile(t)
+}
+
+func TestImportVRFsWithExtraConfigFallback(t *testing.T) {
+	testSetup(t)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	frr := testNewFRR(t, ctx)
+
+	config := Config{
+		Routers: []*RouterConfig{
+			{
+				MyASN: 65000,
+				Neighbors: []*NeighborConfig{
+					{
+						IPFamily:     ipfamily.IPv4,
+						ASN:          "65001",
+						Addr:         "192.168.1.2",
+						EBGPMultiHop: true,
+					},
+				},
+				IPV4Prefixes: []string{"192.169.1.0/24"},
+				ImportVRFs:   []string{"red"},
+			},
+			{
+				MyASN:        65000,
+				VRF:          "red",
+				IPV4Prefixes: []string{"192.171.1.0/24"},
+			},
+		},
+		Loglevel:    LevelFrom(logging.LevelInfo),
+		ExtraConfig: "# foo",
+	}
+
+	err := frr.ApplyConfig(&config)
+	if err != nil {
+		t.Fatalf("Failed to apply config: %s", err)
+	}
+
+	testCheckConfigFile(t)
+}
+
+func TestImportVRFsWithEVPNOnlyNeighbor(t *testing.T) {
+	testSetup(t)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	frr := testNewFRR(t, ctx)
+
+	config := Config{
+		Routers: []*RouterConfig{
+			{
+				MyASN: 65000,
+				Neighbors: []*NeighborConfig{
+					{
+						IPFamily:        ipfamily.IPv4,
+						ASN:             "65001",
+						Addr:            "192.168.1.2",
+						AddressFamilies: []string{"evpn"},
+					},
+				},
+				IPV4Prefixes: []string{"192.169.1.0/24"},
+				ImportVRFs:   []string{"red"},
+			},
+			{
+				MyASN:        65000,
+				VRF:          "red",
+				IPV4Prefixes: []string{"192.171.1.0/24"},
 			},
 		},
 		Loglevel: LevelFrom(logging.LevelInfo),

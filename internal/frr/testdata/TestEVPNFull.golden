@@ -6,7 +6,7 @@ ipv6 nht resolve-via-default
 
 
 
-ip prefix-list 192.168.1.2-allowed-ipv4 seq 1 permit 192.169.1.0/24
+ip prefix-list 192.168.1.2-allowed-ipv4 seq 93578575 permit 192.169.1.0/24
 
 
 ipv6 prefix-list 192.168.1.2-allowed-ipv6 seq 1 deny any

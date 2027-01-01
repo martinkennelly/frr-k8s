@@ -3,14 +3,25 @@
 package webhooks
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/go-kit/log"
 	"github.com/google/go-cmp/cmp"
 	"github.com/metallb/frr-k8s/api/v1beta1"
+	v1admission "k8s.io/api/admission/v1"
 	v1core "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	toolscache "k8s.io/client-go/tools/cache"
+	ctrlcache "sigs.k8s.io/controller-runtime/pkg/cache"
+	"sigs.k8s.io/controller-runtime/pkg/webhook"
+	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 )
 
 const TestNamespace = "test-namespace"
@@ -20,6 +31,72 @@ var existingConfig = v1beta1.FRRConfiguration{
 		Name:      "test-config",
 		Namespace: TestNamespace,
 	},
+}
+
+func TestWebhookRegistrationRequiresCacheSync(t *testing.T) {
+	previousIndexer := hostnameIndexer
+	t.Cleanup(func() { hostnameIndexer = previousIndexer })
+
+	tests := []struct {
+		name          string
+		synced        bool
+		hostnameIndex bool
+		wantErr       error
+	}{
+		{name: "cache sync completed", synced: true},
+		{name: "cache sync canceled", wantErr: context.Canceled},
+		{name: "hostname index enabled", synced: true, hostnameIndex: true},
+		{name: "hostname index explicitly disabled", synced: true, hostnameIndex: false},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			hostnameIndexer = nil
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			mux := http.NewServeMux()
+			checkHandlers := func(registered bool) {
+				t.Helper()
+				for _, path := range []string{frrConfigWebhookPath, healthPath} {
+					_, pattern := mux.Handler(httptest.NewRequest(http.MethodGet, path, nil))
+					if (pattern == path) != registered {
+						t.Fatalf("handler %s registered=%t, want %t", path, pattern == path, registered)
+					}
+				}
+			}
+			waited := false
+			var configInformer ctrlcache.Informer
+			if test.hostnameIndex {
+				configInformer = toolscache.NewSharedIndexInformer(&toolscache.ListWatch{}, &v1beta1.FRRConfiguration{}, 0, toolscache.Indexers{})
+			}
+			c := &webhookStartupCache{configInformer: configInformer}
+			c.wait = func(context.Context) bool {
+				waited = true
+				checkHandlers(false)
+				if !c.nodes || !c.configs {
+					t.Fatal("Node and FRRConfiguration informers must be registered before waiting")
+				}
+				if (hostnameIndexer != nil) != test.hostnameIndex {
+					t.Fatalf("hostname index registered=%t, want %t", hostnameIndexer != nil, test.hostnameIndex)
+				}
+				if !test.synced {
+					cancel()
+				}
+				return test.synced
+			}
+			mgr := &webhookStartupManager{cache: c, server: webhook.NewServer(webhook.Options{WebhookMux: mux})}
+			err := (&FRRConfigValidator{HostnameIndexEnabled: test.hostnameIndex}).SetupWebhookWithManager(ctx, mgr)
+			if !waited {
+				t.Fatal("setup did not wait for cache sync")
+			}
+			if !errors.Is(err, test.wantErr) {
+				t.Fatalf("setup error=%v, want %v", err, test.wantErr)
+			}
+			checkHandlers(test.synced)
+			if (hostnameIndexer != nil) != test.hostnameIndex {
+				t.Fatalf("hostname index registered=%t after setup, want %t", hostnameIndexer != nil, test.hostnameIndex)
+			}
+		})
+	}
 }
 
 func TestValidateFRRConfiguration(t *testing.T) {
@@ -286,7 +363,10 @@ func TestValidateFRRConfiguration(t *testing.T) {
 				warnings, err = validateConfigUpdate(test.config)
 			}
 			if test.failValidate && err == nil {
-				t.Fatalf("test %s failed, expecting error", test.desc)
+				t.Fatal("expected admission to reject the configuration")
+			}
+			if test.failValidate && test.expected != nil && !errors.Is(err, errNodeConfiguration) {
+				t.Fatalf("expected a configuration conflict, got %v", err)
 			}
 
 			if !cmp.Equal(test.warnings, warnings) {
@@ -297,6 +377,30 @@ func TestValidateFRRConfiguration(t *testing.T) {
 				t.Fatalf("test %s failed, %s", test.desc, cmp.Diff(test.expected, mock.configs))
 			}
 		})
+	}
+}
+
+func TestFRRValidationReportsUnavailableInputs(t *testing.T) {
+	previous := getNodes
+	getNodes = func() ([]v1core.Node, error) { return nil, errors.New("node cache unavailable") }
+	t.Cleanup(func() { getNodes = previous })
+	Logger = log.NewNopLogger()
+
+	scheme := runtime.NewScheme()
+	if err := v1beta1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(existingConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	validator := FRRConfigValidator{decoder: admission.NewDecoder(scheme)}
+	response := validator.Handle(t.Context(), admission.Request{AdmissionRequest: v1admission.AdmissionRequest{
+		Operation: v1admission.Create,
+		Object:    runtime.RawExtension{Raw: data},
+	}})
+	if response.Allowed || response.Result == nil || response.Result.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected a transient admission failure, got %+v", response)
 	}
 }
 
@@ -320,5 +424,130 @@ func TestSelectorCacheRetainsPerNodeSelectors(t *testing.T) {
 
 	if got := selectorCache.Len(); got != nodes {
 		t.Fatalf("selector cache holds %d selectors, want %d", got, nodes)
+	}
+}
+
+func TestConfigsPerMatchingNode(t *testing.T) {
+	nodes := []v1core.Node{
+		{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:   "node-0",
+				Labels: map[string]string{"kubernetes.io/hostname": "node-0", "role": "worker"},
+			},
+		},
+		{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:   "node-1",
+				Labels: map[string]string{"kubernetes.io/hostname": "node-1", "role": "worker"},
+			},
+		},
+		{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:   "node-2",
+				Labels: map[string]string{"kubernetes.io/hostname": "node-2", "role": "infra"},
+			},
+		},
+	}
+
+	config := func(name string, nodeSelector metav1.LabelSelector) v1beta1.FRRConfiguration {
+		return v1beta1.FRRConfiguration{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: TestNamespace},
+			Spec:       v1beta1.FRRConfigurationSpec{NodeSelector: nodeSelector},
+		}
+	}
+	incoming := config("incoming", metav1.LabelSelector{})
+	everything := config("everything", metav1.LabelSelector{})
+	workers := config("workers", metav1.LabelSelector{MatchLabels: map[string]string{"role": "worker"}})
+	node0 := config("node-0", metav1.LabelSelector{MatchLabels: map[string]string{"kubernetes.io/hostname": "node-0"}})
+	unmatched := config("unmatched", metav1.LabelSelector{MatchLabels: map[string]string{"role": "control-plane"}})
+	invalid := config("invalid", metav1.LabelSelector{MatchLabels: map[string]string{"app": "@"}})
+
+	oldCfg := config("incoming", metav1.LabelSelector{})
+	oldCfg.Spec.BGP.Routers = []v1beta1.Router{
+		{
+			Neighbors: []v1beta1.Neighbor{
+				{ASN: 64512, Address: "10.0.4.63"},
+			},
+		},
+	}
+	updated := oldCfg.DeepCopy()
+	updated.Spec.BGP.Routers[0].Neighbors[0].EnableGracefulRestart = true
+	workerConfig := incoming.DeepCopy()
+	workerConfig.Spec.NodeSelector = workers.Spec.NodeSelector
+	unmatchedUpdate := updated.DeepCopy()
+	unmatchedUpdate.Spec.NodeSelector = unmatched.Spec.NodeSelector
+
+	tests := []struct {
+		desc     string
+		config   v1beta1.FRRConfiguration
+		existing []v1beta1.FRRConfiguration
+		expected map[string][]v1beta1.FRRConfiguration
+		warnings []string
+	}{
+		{
+			desc:     "fans every config out to all the nodes it selects",
+			config:   incoming,
+			existing: []v1beta1.FRRConfiguration{everything, workers, node0, unmatched},
+			expected: map[string][]v1beta1.FRRConfiguration{
+				"node-0": {everything, workers, node0, incoming},
+				"node-1": {everything, workers, incoming},
+				"node-2": {everything, incoming},
+			},
+		},
+		{
+			desc:     "replaces the existing config of the same name for every node",
+			config:   *updated,
+			existing: []v1beta1.FRRConfiguration{oldCfg},
+			expected: map[string][]v1beta1.FRRConfiguration{
+				"node-0": {*updated},
+				"node-1": {*updated},
+				"node-2": {*updated},
+			},
+			warnings: []string{"Graceful restart configuration changed, it will be available on the next restart"},
+		},
+		{
+			desc:     "only groups nodes selected by the incoming config",
+			config:   *workerConfig,
+			existing: []v1beta1.FRRConfiguration{everything, workers, node0, unmatched},
+			expected: map[string][]v1beta1.FRRConfiguration{
+				"node-0": {everything, workers, node0, *workerConfig},
+				"node-1": {everything, workers, *workerConfig},
+			},
+		},
+		{
+			desc:     "returns no groups or restart warnings when no nodes match",
+			config:   *unmatchedUpdate,
+			existing: []v1beta1.FRRConfiguration{everything, oldCfg},
+			expected: map[string][]v1beta1.FRRConfiguration{},
+		},
+		{
+			desc:     "skips existing configs with invalid selectors",
+			config:   incoming,
+			existing: []v1beta1.FRRConfiguration{invalid, everything},
+			expected: map[string][]v1beta1.FRRConfiguration{
+				"node-0": {everything, incoming},
+				"node-1": {everything, incoming},
+				"node-2": {everything, incoming},
+			},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.desc, func(t *testing.T) {
+			selector, err := metav1.LabelSelectorAsSelector(&test.config.Spec.NodeSelector)
+			if err != nil {
+				t.Fatalf("invalid node selector: %v", err)
+			}
+			grouped, warnings := configsPerMatchingNode(&test.config, selector, nodes, &v1beta1.FRRConfigurationList{Items: test.existing})
+			configs := make(map[string][]v1beta1.FRRConfiguration, len(grouped))
+			for _, n := range grouped {
+				configs[n.name] = n.cfgs.Items
+			}
+			if diff := cmp.Diff(test.expected, configs); diff != "" {
+				t.Fatalf("unexpected configs per node (-want +got):\n%s", diff)
+			}
+			if diff := cmp.Diff(test.warnings, warnings); diff != "" {
+				t.Fatalf("unexpected warnings (-want +got):\n%s", diff)
+			}
+		})
 	}
 }

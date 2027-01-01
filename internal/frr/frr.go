@@ -28,9 +28,10 @@ type StatusFetcher interface {
 type StatusChanged func()
 
 type Status struct {
-	updateTime       string
-	Current          string
-	LastReloadResult string
+	updateTime         string
+	Current            string
+	LastReloadResult   string
+	LastReloadRevision string
 }
 
 type FRR struct {
@@ -164,13 +165,14 @@ const (
 )
 
 func fetchStatus() (Status, error) {
-	timeStamp, status, err := readLastReloadResult()
+	timeStamp, status, revision, err := readLastReloadResult()
 	if err != nil {
 		return Status{}, fmt.Errorf("failed to read status file: %w", err)
 	}
 
 	res := Status{
-		updateTime: timeStamp,
+		updateTime:         timeStamp,
+		LastReloadRevision: revision,
 	}
 
 	bytes, err := os.ReadFile(lastAppliedResult)
@@ -191,15 +193,19 @@ func fetchStatus() (Status, error) {
 	return res, nil
 }
 
-func readLastReloadResult() (string, string, error) {
-	bytes, err := os.ReadFile(statusFileName)
+func readLastReloadResult() (string, string, string, error) {
+	data, err := os.ReadFile(statusFileName)
 	if err != nil {
-		return "", "", fmt.Errorf("failed to read status file: %w", err)
+		return "", "", "", fmt.Errorf("failed to read status file: %w", err)
 	}
 
-	lastReloadStatus := strings.Fields(string(bytes))
-	if len(lastReloadStatus) != 2 {
-		return "", "", fmt.Errorf("invalid status file format: %s", string(bytes))
+	fields := strings.Fields(string(data))
+	switch len(fields) {
+	case 2:
+		return fields[0], fields[1], "", nil
+	case 3:
+		return fields[0], fields[1], fields[2], nil
+	default:
+		return "", "", "", fmt.Errorf("invalid FRR reload status format")
 	}
-	return lastReloadStatus[0], lastReloadStatus[1], nil
 }
