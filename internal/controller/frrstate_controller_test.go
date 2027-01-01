@@ -302,9 +302,6 @@ func TestReconcilePrunedRevisions(t *testing.T) {
 			if statusUpdates != 1 {
 				t.Fatalf("expected one status update, got %d", statusUpdates)
 			}
-			if !reconciler.revisionsPruned.Load() {
-				t.Fatal("expected the reconciler to detect pruned revisions")
-			}
 			got := &frrk8sv1beta1.FRRNodeState{}
 			if err := client.Get(context.Background(), request.NamespacedName, got); err != nil {
 				t.Fatal(err)
@@ -315,5 +312,96 @@ func TestReconcilePrunedRevisions(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestReconcilePartiallyPrunedRevisions(t *testing.T) {
+	if err := logging.InitWithWriter(io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	scheme := runtime.NewScheme()
+	if err := frrk8sv1beta1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	request := reconcile.Request{NamespacedName: types.NamespacedName{Name: "node"}}
+	state := &frrk8sv1beta1.FRRNodeState{ObjectMeta: metav1.ObjectMeta{
+		Name:        request.Name,
+		Annotations: map[string]string{conversionRevisionAnnotation: "old"},
+	}}
+	statusUpdates, patches := 0, 0
+	pruneReload := true
+	fakeClient := fake.NewClientBuilder().WithScheme(scheme).
+		WithObjects(state).
+		WithStatusSubresource(&frrk8sv1beta1.FRRNodeState{}).
+		WithInterceptorFuncs(interceptor.Funcs{
+			SubResourceUpdate: func(ctx context.Context, c client.Client, subresource string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+				statusUpdates++
+				if pruneReload {
+					obj.(*frrk8sv1beta1.FRRNodeState).Status.LastReloadRevision = ""
+				}
+				return c.SubResource(subresource).Update(ctx, obj, opts...)
+			},
+			Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+				patches++
+				return c.Patch(ctx, obj, patch, opts...)
+			},
+		}).Build()
+	conversion := &fakeConversionResult{result: "success"}
+	reconciler := &FRRStateReconciler{
+		Client:           fakeClient,
+		NodeName:         request.Name,
+		FRRStatus:        &fakeFRRStatus{lastReloadResult: "success", lastReloadRevision: "reload"},
+		ConversionResult: conversion,
+	}
+
+	for _, revision := range []string{"A", "B", ""} {
+		conversion.revision = revision
+		result, err := reconciler.Reconcile(ctx, request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if result.RequeueAfter <= 0 || result.RequeueAfter > revisionProbeInterval {
+			t.Fatalf("expected a bounded reload field probe, got %v", result)
+		}
+		if err := fakeClient.Get(ctx, request.NamespacedName, state); err != nil {
+			t.Fatal(err)
+		}
+		if state.Status.LastConversionRevision != revision {
+			t.Fatalf("conversion status %q, want %q", state.Status.LastConversionRevision, revision)
+		}
+		if _, found := state.Annotations[conversionRevisionAnnotation]; found {
+			t.Fatalf("obsolete conversion annotation: %v", state.Annotations)
+		}
+		if state.Status.LastReloadRevision != "" || state.Annotations[reloadRevisionAnnotation] != "reload" {
+			t.Fatalf("missing reload fallback: status=%+v annotations=%v", state.Status, state.Annotations)
+		}
+
+		previousUpdates, previousPatches := statusUpdates, patches
+		if _, err := reconciler.Reconcile(ctx, request); err != nil {
+			t.Fatal(err)
+		}
+		if statusUpdates != previousUpdates || patches != previousPatches {
+			t.Fatal("unchanged reconcile wrote status or annotations")
+		}
+	}
+
+	pruneReload = false
+	reconciler.reloadProbeAt = time.Now().Add(-time.Second)
+	result, err := reconciler.Reconcile(ctx, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.RequeueAfter != 0 {
+		t.Fatalf("unexpected capability probe after schema upgrade: %v", result)
+	}
+	if err := fakeClient.Get(ctx, request.NamespacedName, state); err != nil {
+		t.Fatal(err)
+	}
+	if state.Status.LastReloadRevision != "reload" {
+		t.Fatalf("status did not pick up the schema upgrade: %+v", state.Status)
+	}
+	if _, found := state.Annotations[reloadRevisionAnnotation]; found {
+		t.Fatalf("obsolete reload annotation: %v", state.Annotations)
 	}
 }

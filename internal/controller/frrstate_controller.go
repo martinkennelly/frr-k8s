@@ -20,7 +20,7 @@ import (
 	"context"
 	"reflect"
 	"regexp"
-	"sync/atomic"
+	"time"
 
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -47,6 +47,7 @@ var passwordRegex = regexp.MustCompile(`password.*`)
 const (
 	conversionRevisionAnnotation = "frrk8s.metallb.io/last-conversion-revision"
 	reloadRevisionAnnotation     = "frrk8s.metallb.io/last-reload-revision"
+	revisionProbeInterval        = 5 * time.Minute
 )
 
 // FRRStateReconciler reconciles the FRRStatus object.
@@ -57,7 +58,9 @@ type FRRStateReconciler struct {
 	NodeName         string
 	FRRStatus        frr.StatusFetcher
 	ConversionResult ConversionResultFetcher
-	revisionsPruned  atomic.Bool
+	// The controller runs one reconcile at a time. Probe capabilities per field.
+	conversionProbeAt time.Time
+	reloadProbeAt     time.Time
 }
 
 type stateEvent struct {
@@ -114,10 +117,13 @@ func (r *FRRStateReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		LastConversionRevision: revision,
 		LastReloadRevision:     frrStatus.LastReloadRevision,
 	}
+	now := time.Now()
 	comparison := newStatus
-	if r.revisionsPruned.Load() {
-		comparison.LastConversionRevision = state.Status.LastConversionRevision
-		comparison.LastReloadRevision = state.Status.LastReloadRevision
+	if state.Status.LastConversionRevision == "" && now.Before(r.conversionProbeAt) {
+		comparison.LastConversionRevision = ""
+	}
+	if state.Status.LastReloadRevision == "" && now.Before(r.reloadProbeAt) {
+		comparison.LastReloadRevision = ""
 	}
 	statusChanged := !reflect.DeepEqual(state.Status, comparison)
 	if statusChanged {
@@ -127,10 +133,9 @@ func (r *FRRStateReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 			level.Error(l).Log("controller", "FRRStateReconciler", "failed to update", err)
 			return ctrl.Result{}, err
 		}
-		if (revision != "" && state.Status.LastConversionRevision == "") ||
-			(frrStatus.LastReloadRevision != "" && state.Status.LastReloadRevision == "") {
-			r.revisionsPruned.Store(true)
-		}
+		probedAt := time.Now()
+		r.conversionProbeAt = nextRevisionProbe(r.conversionProbeAt, probedAt, revision, state.Status.LastConversionRevision)
+		r.reloadProbeAt = nextRevisionProbe(r.reloadProbeAt, probedAt, frrStatus.LastReloadRevision, state.Status.LastReloadRevision)
 	}
 	if err := r.mirrorRevisions(ctx, state, revision, frrStatus.LastReloadRevision); err != nil {
 		level.Error(l).Log("controller", "FRRStateReconciler", "failed to mirror revisions", err)
@@ -140,7 +145,29 @@ func (r *FRRStateReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		level.Debug(l).Log("controller", "FRRStateReconciler", "updated nodestate", dumpResource(state))
 	}
 
+	var nextProbe time.Time
+	if revision != "" && state.Status.LastConversionRevision == "" {
+		nextProbe = r.conversionProbeAt
+	}
+	if frrStatus.LastReloadRevision != "" && state.Status.LastReloadRevision == "" &&
+		(nextProbe.IsZero() || r.reloadProbeAt.Before(nextProbe)) {
+		nextProbe = r.reloadProbeAt
+	}
+	if !nextProbe.IsZero() {
+		return ctrl.Result{RequeueAfter: max(time.Until(nextProbe), time.Millisecond)}, nil
+	}
 	return ctrl.Result{}, nil
+}
+
+func nextRevisionProbe(previous, now time.Time, desired, persisted string) time.Time {
+	if persisted != "" {
+		return time.Time{}
+	}
+	if desired != "" {
+		return now.Add(revisionProbeInterval)
+	}
+	// An empty write does not establish field support.
+	return previous
 }
 
 // mirrorRevisions keeps the revision correlation available on clusters whose
