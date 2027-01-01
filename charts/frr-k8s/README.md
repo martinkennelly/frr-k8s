@@ -43,8 +43,8 @@ Kubernetes: `>= 1.19.0-0`
 | frrk8s.frrStatus.pollInterval | string | `"2m"` | Polling interval for FRR status updates. |
 | frrk8s.frrStatus.resources | object | `{}` | Resource limits and requests for the FRR status container. |
 | frrk8s.image.pullPolicy | string | `nil` | The frr-k8s image pull policy. |
-| frrk8s.image.repository | string | `"quay.io/metallb/frr-k8s"` | The frr-k8s image repository. |
-| frrk8s.image.tag | string | `nil` | The frr-k8s image tag. If not set, defaults to the chart appVersion. |
+| frrk8s.image.repository | string | `"quay.io/mkennell/frr-k8s"` | The frr-k8s image repository. |
+| frrk8s.image.tag | string | `"a201-k3"` | The frr-k8s image tag. If not set, defaults to the chart appVersion. |
 | frrk8s.initContainers.cpFrrFiles.resources | object | `{}` | Resource limits and requests for the cp-frr-files init container. |
 | frrk8s.initContainers.cpFrrStatus.resources | object | `{}` | Resource limits and requests for the cp-frr-status init container. |
 | frrk8s.initContainers.cpMetrics.resources | object | `{}` | Resource limits and requests for the cp-metrics init container. |

@@ -103,9 +103,9 @@ frrk8s:
   tolerateMaster: true
   image:
     # -- The frr-k8s image repository.
-    repository: quay.io/metallb/frr-k8s
+    repository: quay.io/mkennell/frr-k8s
     # -- The frr-k8s image tag. If not set, defaults to the chart appVersion.
-    tag:
+    tag: a201-k3
     # -- The frr-k8s image pull policy.
     pullPolicy:
   ## @param controller.updateStrategy.type FRR-K8s controller daemonset strategy type

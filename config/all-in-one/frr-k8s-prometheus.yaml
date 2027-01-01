@@ -1613,7 +1613,7 @@ spec:
           valueFrom:
             fieldRef:
               fieldPath: metadata.namespace
-        image: quay.io/metallb/frr-k8s:main
+        image: quay.io/mkennell/frr-k8s:a201-k3
         imagePullPolicy: IfNotPresent
         livenessProbe:
           httpGet:
@@ -1730,7 +1730,7 @@ spec:
           valueFrom:
             fieldRef:
               fieldPath: metadata.namespace
-        image: quay.io/metallb/frr-k8s:main
+        image: quay.io/mkennell/frr-k8s:a201-k3
         imagePullPolicy: IfNotPresent
         livenessProbe:
           httpGet:
@@ -1894,7 +1894,7 @@ spec:
         - -ec
         - mkdir -p /etc/frr_reloader/vtysh-bin && cp -f /frr-reloader.sh /usr/lib/frr/frr-coalesce.py
           /etc/frr_reloader/ && cp -f /usr/lib/frr/vtysh-bin/vtysh /etc/frr_reloader/vtysh-bin/vtysh
-        image: quay.io/metallb/frr-k8s:main
+        image: quay.io/mkennell/frr-k8s:a201-k3
         imagePullPolicy: IfNotPresent
         name: cp-reloader
         volumeMounts:
@@ -1904,7 +1904,7 @@ spec:
         - /bin/sh
         - -c
         - cp -f /frr-metrics /etc/frr_metrics/
-        image: quay.io/metallb/frr-k8s:main
+        image: quay.io/mkennell/frr-k8s:a201-k3
         name: cp-metrics
         volumeMounts:
         - mountPath: /etc/frr_metrics
@@ -1913,7 +1913,7 @@ spec:
         - /bin/sh
         - -c
         - cp -f /frr-status /etc/frr_status/
-        image: quay.io/metallb/frr-k8s:main
+        image: quay.io/mkennell/frr-k8s:a201-k3
         name: cp-frr-status
         volumeMounts:
         - mountPath: /etc/frr_status
