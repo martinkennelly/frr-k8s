@@ -13,6 +13,8 @@ import (
 	"sync"
 
 	corev1 "k8s.io/api/core/v1"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
+	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/selection"
 	"k8s.io/apimachinery/pkg/types"
@@ -114,80 +116,92 @@ func validateOVNNodeLabelAuthority(cfg *frrk8sv1beta1.FRRConfiguration, nodeLabe
 	return nil
 }
 
-// mergeFRRConfigurations unions the primary (node-labeled) and fallback
-// (unlabeled) cache contents before configsForNode applies the authoritative
-// selector semantics. Configurations labeled for another node are excluded,
-// and duplicates observed in both caches during a label transition are
-// collapsed by namespace/name.
-func mergeFRRConfigurations(primary, fallback []frrk8sv1beta1.FRRConfiguration, nodeLabels map[string]string, key, value string) ([]frrk8sv1beta1.FRRConfiguration, error) {
-	merged := make(map[string]frrk8sv1beta1.FRRConfiguration, len(primary)+len(fallback))
-	add := func(cfg frrk8sv1beta1.FRRConfiguration, fromPrimary bool) error {
-		if labelValue, hasLabel := cfg.Labels[key]; hasLabel {
-			if labelValue != value {
-				return nil
-			}
-			if err := validateOVNNodeLabelAuthority(&cfg, nodeLabels, key, value); err != nil {
-				if errors.Is(err, errConfigNotForLocalNode) {
-					return nil
-				}
-				return err
-			}
-		}
-		mapKey := cfg.Namespace + "/" + cfg.Name
-		existing, found := merged[mapKey]
-		if !found {
-			merged[mapKey] = cfg
-			return nil
-		}
-		merged[mapKey] = preferFRRConfiguration(existing, cfg, fromPrimary)
-		return nil
-	}
-
+// mergeFRRConfigurations resolves duplicates before evaluating label authority.
+func mergeFRRConfigurations(primary, fallback []frrk8sv1beta1.FRRConfiguration, nodeLabels map[string]string, key, value string,
+	getCurrent func(types.NamespacedName) (*frrk8sv1beta1.FRRConfiguration, error),
+) ([]frrk8sv1beta1.FRRConfiguration, error) {
+	merged := make(map[types.NamespacedName]frrk8sv1beta1.FRRConfiguration, len(primary)+len(fallback))
 	for _, cfg := range fallback {
-		if err := add(cfg, false); err != nil {
-			return nil, err
-		}
+		merged[client.ObjectKeyFromObject(&cfg)] = cfg
 	}
 	for _, cfg := range primary {
-		if err := add(cfg, true); err != nil {
-			return nil, err
+		name := client.ObjectKeyFromObject(&cfg)
+		if previous, found := merged[name]; found {
+			preferred := newerFRRConfiguration(&previous, &cfg, key)
+			if preferred == nil {
+				if getCurrent == nil {
+					return nil, fmt.Errorf("conflicting cached FRRConfiguration %s requires an authoritative read", name)
+				}
+				var err error
+				preferred, err = getCurrent(name)
+				if k8serrors.IsNotFound(err) {
+					delete(merged, name)
+					continue
+				}
+				if err != nil {
+					return nil, fmt.Errorf("reading current FRRConfiguration %s: %w", name, err)
+				}
+			}
+			cfg = *preferred
 		}
+		merged[name] = cfg
 	}
 
-	names := make([]string, 0, len(merged))
+	names := make([]types.NamespacedName, 0, len(merged))
 	for name := range merged {
 		names = append(names, name)
 	}
-	sort.Strings(names)
+	sort.Slice(names, func(i, j int) bool {
+		if names[i].Namespace == names[j].Namespace {
+			return names[i].Name < names[j].Name
+		}
+		return names[i].Namespace < names[j].Namespace
+	})
 
 	result := make([]frrk8sv1beta1.FRRConfiguration, 0, len(names))
 	for _, name := range names {
-		result = append(result, merged[name])
+		cfg := merged[name]
+		if labelValue, hasLabel := cfg.Labels[key]; hasLabel {
+			if labelValue != value {
+				continue
+			}
+			if err := validateOVNNodeLabelAuthority(&cfg, nodeLabels, key, value); err != nil {
+				if errors.Is(err, errConfigNotForLocalNode) {
+					continue
+				}
+				frrConfigLabelContractViolations.Inc()
+				return nil, err
+			}
+		}
+		result = append(result, cfg)
 	}
 	return result, nil
 }
 
-// preferFRRConfiguration resolves the two cache views of one object. The
-// primary cache is authoritative for the same UID because it carries the
-// current OVN label. A recreated object (different UID) is resolved by
-// creation time so a stale cache cannot resurrect the old configuration.
-func preferFRRConfiguration(existing, incoming frrk8sv1beta1.FRRConfiguration, incomingPrimary bool) frrk8sv1beta1.FRRConfiguration {
-	if existing.UID == incoming.UID {
-		if incomingPrimary {
-			return incoming
+// newerFRRConfiguration returns nil when the two watches do not establish
+// the current object. Resource versions are opaque and cannot break ties.
+func newerFRRConfiguration(a, b *frrk8sv1beta1.FRRConfiguration, labelKey string) *frrk8sv1beta1.FRRConfiguration {
+	if a.UID != b.UID {
+		if a.CreationTimestamp.After(b.CreationTimestamp.Time) {
+			return a
 		}
-		return existing
+		if b.CreationTimestamp.After(a.CreationTimestamp.Time) {
+			return b
+		}
+		return nil
 	}
-	if incoming.CreationTimestamp.After(existing.CreationTimestamp.Time) {
-		return incoming
+	if a.Generation > b.Generation {
+		return a
 	}
-	if existing.CreationTimestamp.After(incoming.CreationTimestamp.Time) {
-		return existing
+	if b.Generation > a.Generation {
+		return b
 	}
-	if incomingPrimary {
-		return incoming
+	aLabel, aLabeled := a.Labels[labelKey]
+	bLabel, bLabeled := b.Labels[labelKey]
+	if aLabeled == bLabeled && aLabel == bLabel && apiequality.Semantic.DeepEqual(a.Spec, b.Spec) {
+		return b
 	}
-	return existing
+	return nil
 }
 
 // configListBytes estimates the serialized size of a configuration list for
@@ -237,12 +251,15 @@ func (r *FRRConfigurationReconciler) listConfigs(ctx context.Context) ([]frrk8sv
 	if err := r.Get(ctx, types.NamespacedName{Name: r.NodeName}, node); err != nil {
 		return nil, err
 	}
-	merged, err := mergeFRRConfigurations(primary.Items, fallback.Items, node.Labels, r.NodeLabelKey, r.NodeLabelValue)
-	if err != nil {
-		frrConfigLabelContractViolations.Inc()
-		return nil, err
-	}
-	return merged, nil
+	return mergeFRRConfigurations(primary.Items, fallback.Items, node.Labels, r.NodeLabelKey, r.NodeLabelValue,
+		func(name types.NamespacedName) (*frrk8sv1beta1.FRRConfiguration, error) {
+			if r.APIReader == nil {
+				return nil, fmt.Errorf("OVN-scoped FRRConfiguration cache is enabled without an API reader")
+			}
+			var current frrk8sv1beta1.FRRConfiguration
+			err := r.APIReader.Get(ctx, name, &current)
+			return &current, err
+		})
 }
 
 func (r *FRRConfigurationReconciler) recordSourceMetrics(source string, configs []frrk8sv1beta1.FRRConfiguration, once *sync.Once) {

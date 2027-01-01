@@ -269,6 +269,7 @@ func startFRRControllers(ctx context.Context, mgr manager.Manager, params params
 		OVNScopedCacheEnabled: params.ovnScopedCache,
 		FallbackCache:         fallbackCache,
 		FallbackReader:        fallbackCache,
+		APIReader:             mgr.GetAPIReader(),
 		NodeLabelKey:          controller.OVNRouteAdvertisementsNodeLabel,
 		NodeLabelValue:        controller.RouteAdvertisementsNodeLabel(params.nodeName),
 	}

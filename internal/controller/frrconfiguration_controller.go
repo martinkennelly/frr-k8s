@@ -78,6 +78,7 @@ type FRRConfigurationReconciler struct {
 	OVNScopedCacheEnabled bool
 	FallbackCache         cache.Cache
 	FallbackReader        client.Reader
+	APIReader             client.Reader
 	NodeLabelKey          string
 	NodeLabelValue        string
 	primaryListOnce       sync.Once

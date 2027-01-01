@@ -144,7 +144,7 @@ func TestMergeFRRConfigurationsLifecycle(t *testing.T) {
 		merged, err := mergeFRRConfigurations(
 			[]frrk8sv1beta1.FRRConfiguration{localLabeled},
 			[]frrk8sv1beta1.FRRConfiguration{unlabeled, multiNode},
-			testNodeLabels(), testLabelKey, testLabelValue)
+			testNodeLabels(), testLabelKey, testLabelValue, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -157,7 +157,7 @@ func TestMergeFRRConfigurationsLifecycle(t *testing.T) {
 		invalid := testConfig("labeled-multi", "ns", testLabelValue, roleSelector())
 		_, err := mergeFRRConfigurations(
 			[]frrk8sv1beta1.FRRConfiguration{invalid}, nil,
-			testNodeLabels(), testLabelKey, testLabelValue)
+			testNodeLabels(), testLabelKey, testLabelValue, nil)
 		if err == nil || !strings.Contains(err.Error(), "does not pin") {
 			t.Fatalf("expected label authority error, got %v", err)
 		}
@@ -173,7 +173,7 @@ func TestMergeFRRConfigurationsLifecycle(t *testing.T) {
 		})
 		_, err := mergeFRRConfigurations(
 			[]frrk8sv1beta1.FRRConfiguration{invalid}, nil,
-			testNodeLabels(), testLabelKey, testLabelValue)
+			testNodeLabels(), testLabelKey, testLabelValue, nil)
 		if err == nil || !strings.Contains(err.Error(), "matchExpressions") {
 			t.Fatalf("expected matchExpressions error, got %v", err)
 		}
@@ -183,31 +183,12 @@ func TestMergeFRRConfigurationsLifecycle(t *testing.T) {
 		stale := testConfig("wrong-host", "ns", testLabelValue, hostnameSelector(testOtherHost))
 		merged, err := mergeFRRConfigurations(
 			[]frrk8sv1beta1.FRRConfiguration{stale}, nil,
-			testNodeLabels(), testLabelKey, testLabelValue)
+			testNodeLabels(), testLabelKey, testLabelValue, nil)
 		if err != nil {
 			t.Fatalf("stale labeled config must be skipped, got %v", err)
 		}
 		if len(merged) != 0 {
 			t.Fatalf("stale labeled config was not skipped: %v", merged)
-		}
-	})
-
-	t.Run("same UID in both caches is deduplicated", func(t *testing.T) {
-		primaryCopy := localLabeled.DeepCopy()
-		fallbackCopy := localLabeled.DeepCopy()
-		fallbackCopy.Labels = nil
-		merged, err := mergeFRRConfigurations(
-			[]frrk8sv1beta1.FRRConfiguration{*primaryCopy},
-			[]frrk8sv1beta1.FRRConfiguration{*fallbackCopy},
-			testNodeLabels(), testLabelKey, testLabelValue)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(merged) != 1 {
-			t.Fatalf("got %d configs, want 1", len(merged))
-		}
-		if merged[0].Labels[testLabelKey] != testLabelValue {
-			t.Fatal("primary copy should win for the same UID")
 		}
 	})
 
@@ -221,7 +202,7 @@ func TestMergeFRRConfigurationsLifecycle(t *testing.T) {
 		merged, err := mergeFRRConfigurations(
 			[]frrk8sv1beta1.FRRConfiguration{oldCfg},
 			[]frrk8sv1beta1.FRRConfiguration{*newCfg},
-			testNodeLabels(), testLabelKey, testLabelValue)
+			testNodeLabels(), testLabelKey, testLabelValue, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -233,7 +214,7 @@ func TestMergeFRRConfigurationsLifecycle(t *testing.T) {
 	t.Run("shuffled union is deterministic", func(t *testing.T) {
 		primary := []frrk8sv1beta1.FRRConfiguration{localLabeled}
 		fallback := []frrk8sv1beta1.FRRConfiguration{unlabeled, multiNode}
-		want, err := mergeFRRConfigurations(primary, fallback, testNodeLabels(), testLabelKey, testLabelValue)
+		want, err := mergeFRRConfigurations(primary, fallback, testNodeLabels(), testLabelKey, testLabelValue, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -241,7 +222,7 @@ func TestMergeFRRConfigurationsLifecycle(t *testing.T) {
 		for i := 0; i < 50; i++ {
 			rng.Shuffle(len(primary), func(i, j int) { primary[i], primary[j] = primary[j], primary[i] })
 			rng.Shuffle(len(fallback), func(i, j int) { fallback[i], fallback[j] = fallback[j], fallback[i] })
-			got, err := mergeFRRConfigurations(primary, fallback, testNodeLabels(), testLabelKey, testLabelValue)
+			got, err := mergeFRRConfigurations(primary, fallback, testNodeLabels(), testLabelKey, testLabelValue, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -289,7 +270,7 @@ func TestTwoCacheUnionMatchesFullList(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		merged, err := mergeFRRConfigurations(primary, fallback, nodeLabels, testLabelKey, testLabelValue)
+		merged, err := mergeFRRConfigurations(primary, fallback, nodeLabels, testLabelKey, testLabelValue, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -354,7 +335,7 @@ func TestMergeExcludesOtherNodeLabeledConfigs(t *testing.T) {
 		{name: "both", primary: []frrk8sv1beta1.FRRConfiguration{other}, fallback: []frrk8sv1beta1.FRRConfiguration{other}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			merged, err := mergeFRRConfigurations(tc.primary, tc.fallback, testNodeLabels(), testLabelKey, testLabelValue)
+			merged, err := mergeFRRConfigurations(tc.primary, tc.fallback, testNodeLabels(), testLabelKey, testLabelValue, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -374,7 +355,7 @@ func TestHostnameChange(t *testing.T) {
 	merged, err := mergeFRRConfigurations(
 		[]frrk8sv1beta1.FRRConfiguration{localLabeled, changed},
 		[]frrk8sv1beta1.FRRConfiguration{unlabeled},
-		changedLabels, testLabelKey, testLabelValue)
+		changedLabels, testLabelKey, testLabelValue, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -405,7 +386,7 @@ func TestHostnameCollisionOwnLabelOnly(t *testing.T) {
 
 	primary := []frrk8sv1beta1.FRRConfiguration{local}
 	fallback := []frrk8sv1beta1.FRRConfiguration{unlabeled}
-	merged, err := mergeFRRConfigurations(primary, fallback, collidingLabels, testLabelKey, testLabelValue)
+	merged, err := mergeFRRConfigurations(primary, fallback, collidingLabels, testLabelKey, testLabelValue, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -529,5 +510,66 @@ func TestListConfigsDisabledUsesSingleCache(t *testing.T) {
 	}
 	if len(configs) != 1 {
 		t.Fatalf("got %d configs, want 1", len(configs))
+	}
+}
+
+func TestMergeFRRConfigurationsOverlappingWatches(t *testing.T) {
+	for _, test := range []struct {
+		name         string
+		moveToLabel  bool
+		labelOnly    bool
+		recreate     bool
+		wantAPIReads int
+	}{
+		{name: "remove label and change spec"},
+		{name: "add label and change spec", moveToLabel: true},
+		{name: "remove label only", labelOnly: true, wantAPIReads: 1},
+		{name: "add label only", moveToLabel: true, labelOnly: true, wantAPIReads: 1},
+		{name: "recreate with tied creation timestamps", recreate: true, wantAPIReads: 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			old := testConfig("transition", "ns", testLabelValue, hostnameSelector(testHostname))
+			old.UID = "old"
+			old.Generation = 4
+			old.CreationTimestamp = metav1.NewTime(time.Unix(100, 0))
+			old.Spec.BGP.Routers = []frrk8sv1beta1.Router{{ASN: 64512, Prefixes: []string{"192.0.2.0/24"}}}
+
+			current := old.DeepCopy()
+			current.Labels = nil
+			if !test.labelOnly {
+				current.Generation = 5
+				current.Spec.BGP.Routers[0].Prefixes = nil
+			}
+			if test.recreate {
+				current.Generation = 1
+				current.UID = "new"
+			}
+			primary, fallback := &old, current
+			if test.moveToLabel {
+				current.Labels, old.Labels = old.Labels, nil
+				primary, fallback = current, &old
+			}
+
+			reads := 0
+			merged, err := mergeFRRConfigurations(
+				[]frrk8sv1beta1.FRRConfiguration{*primary}, []frrk8sv1beta1.FRRConfiguration{*fallback},
+				testNodeLabels(), testLabelKey, testLabelValue,
+				func(key types.NamespacedName) (*frrk8sv1beta1.FRRConfiguration, error) {
+					reads++
+					if key.Name != current.Name || key.Namespace != current.Namespace {
+						t.Fatalf("unexpected read for %s", key)
+					}
+					return current, nil
+				})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if reads != test.wantAPIReads {
+				t.Fatalf("read %d times, want %d", reads, test.wantAPIReads)
+			}
+			if diff := cmp.Diff([]frrk8sv1beta1.FRRConfiguration{*current}, merged); diff != "" {
+				t.Fatalf("merged stale configuration (-want +got):\n%s", diff)
+			}
+		})
 	}
 }
